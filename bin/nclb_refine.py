@@ -62,6 +62,7 @@ def main():
     p.add_argument("--run-rescue", action="store_true", help="Enable Phase 4 LLM unbinned-bin rescue (ensemble mode)")
     p.add_argument("--max-p4", type=int, default=None)
     p.add_argument("--all-bins-p1", action="store_true", help="Inspect ALL bins >= min-bin-bp in P1, not just flagged ones")
+    p.add_argument("--no-taxonomy", action="store_true", help="Ablation mode: hide all contig taxonomy from the harness")
     p.add_argument("--target-bins-file", type=Path, default=None, help="Optional file with one bin_id per line (for dev subset)")
     p.add_argument("--eval-cami2", action="store_true", help="Run AMBER-exact CAMI II Marine ground-truth evaluation after refinement")
     p.add_argument("--eval-cami3", action="store_true", help="Run AMBER-exact CAMI III Human Gut Toy ground-truth evaluation after refinement")
@@ -107,6 +108,9 @@ def main():
             extra_binner_paths=extra_paths or None,
             min_len=args.min_len,
         )
+    if args.no_taxonomy:
+        ws.taxonomy = [None] * ws.n_contigs
+        print("[INFO] --no-taxonomy ablation enabled: all contig taxonomy cleared.", file=sys.stderr, flush=True)
     before_map = ws.to_contig_bin_map()
 
     cfg = RefinementConfig(
