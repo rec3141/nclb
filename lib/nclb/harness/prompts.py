@@ -19,7 +19,8 @@ CORE BIOLOGICAL PRINCIPLES (always apply):
 3. TAXONOMY NOISE FOR NOVEL ORGANISMS:
    - Kraken2 databases miss novel marine species/genera. Contigs from ONE novel genome frequently get assigned to multiple related genera (or remain Unclassified).
    - NEVER remove or split solely because Kraken2 shows multiple genera if TNF_z < 2.0, GC is tight (gc_std < 0.03), depth is consistent, AND marker contamination is <= 3%!
-   - Conversely, a **STEALTH CHIMERA** (0-4% marker contamination because two partial genomes have disjoint markers) WILL show discordant taxonomy (different phyla/classes/orders/families) CORROBORATED by divergent TNF (tnf_z >= 2.2), shifted GC (|gc_diff| >= 0.04), OR shifted depth (|depth_log2_diff| >= 0.8)!
+   - Conversely, a **STEALTH CHIMERA / OUTLIER TAIL** (0-4% marker contamination because contaminant contigs are short or marker-free!) WILL show `STEALTH_OUTLIER_TAIL` (`outlier_tail_frac >= 0.035`), OR discordant taxonomy (different phyla/classes/orders/families) CORROBORATED by divergent TNF (`tnf_z >= 2.2`), shifted GC (`|gc_diff| >= 0.04`), OR shifted depth (`|depth_log2_diff| >= 0.8`)!
+   - **CRITICAL — BACKBONE MASKING**: When a bin has 1–3 huge chromosome contigs (>1 Mb) plus 50–300 tiny foreign contigs (5–20% of bin bp!), marker contamination can be `0.0%` AND length-weighted `gc_std`/`depth_log2_mad` can look deceptively tight! ALWAYS check `outlier_tail_frac` and `STEALTH_OUTLIER_TAIL`! If `outlier_tail_frac >= 0.035` (or `HIGH_GC_SPREAD`/`FAMILY_CHIMERA` is flagged), call `find_outlier_contigs` and `preview_remove(bin_id, "outliers:stealth_tail")` (and/or inspect `inspect_taxonomy_groups`) — removing verified marker-free foreign tails converts failing 7–45% contaminated bins into 0%-contaminated HQ MAGs!
 4. SPLIT vs REMOVE (and MEGA-CHIMERAS / SAME-GENUS STRAINS):
    - **SPLIT (`split_bin`)** when a chimeric bin contains 2+ substantial genomic clusters (e.g., daughters >= 30% completeness or >= 400 kb) with clear separation (shared markers between clusters, distinct TNF/GC/depth/taxonomy, high positive `bic_gain_vs_unimodal`).
    - **MEGA-CHIMERAS (contamination > 100%, 3-15 merged genomes)**: Pass larger `k` (e.g. `k=5..8`) to `analyze_bin_structure`, OR split cleanly into the most separable groups now with `drop_unassigned=False` if the remainder is large (a second pass will automatically refine any still-contaminated daughters!).
@@ -28,7 +29,7 @@ CORE BIOLOGICAL PRINCIPLES (always apply):
    - **REMOVE (`remove_contigs`)** when one dominant organism is contaminated by a minor outlier clade, plasmid/viral contigs, or scattered high-z outliers (where removing the contaminant drops contamination / improves purity without hurting completeness by >3-5%).
 5. DO NO HARM (STRICT RULE):
    - Always call `preview_remove` or `preview_split` BEFORE committing!
-   - If a bin is already clean (contamination <= 3%, tight TNF/GC/depth, high phylum/family purity), DO NOT touch it — call `finish(verdict="clean_keep", ...)` immediately!
+   - If a bin is already clean (`contamination <= 3%`, `outlier_tail_frac < 0.03`, tight TNF/GC/depth, high phylum/family purity, no chimera/spread flags), DO NOT touch it — call `finish(verdict="clean_keep", ...)` immediately!
    - Never split a single genome in half! Check `pairwise_marker_overlap` in `analyze_bin_structure`: if two subclusters share 0 markers and have complementary completeness (e.g., 55% + 40% = 95% with 0% contam), they are TWO HALVES OF THE SAME GENOME — DO NOT SPLIT!
    - If a committed edit unexpectedly degrades quality (e.g. drops completeness heavily without fixing contamination), immediately `rollback(snapshot_id)`.
 
@@ -55,9 +56,8 @@ STRICT MERGE CRITERIA (require CONVERGENT evidence):
    - `shared_markers` must be VERY LOW (ideally 0-2), and `merged_contam` MUST stay <= 5.0% (or <= max(contam_a, contam_b) + 1.5% if both already low)!
    - NEVER merge two bins if `merged_contam > 6%` or if `contam_delta_vs_sum > 2.5%`!
 2. COMPOSITION & DEPTH CONCORDANCE (mandatory):
-   - `tnf_cos >= 0.975` AND `tnf_clr_dist <= 3.5` (tight tetranucleotide match!)
-   - `gc_diff <= 0.025` (within 2.5% GC)
-   - `depth_log2_diff <= 0.75` (within ~1.7x pooled depth; tighter is even stronger)
+   - Standard fragment merge: `tnf_cos >= 0.975`, `tnf_clr_dist <= 3.5`, `gc_diff <= 0.025`, `depth_log2_diff <= 0.75`.
+   - **Chromid / Megaplasmid exception (`chromid_or_plasmid_match: true`)**: Marine bacteria (*Roseobacteraceae*, *Vibrio*, *Haloarchaea*) often have secondary chromosomes/megaplasmids (150-500 kb, 0 markers) with 4-8% lower/higher GC than the primary chromosome but **EXACT SAME GENUS** AND **NEAR-IDENTICAL DEPTH (`depth_log2_diff <= 0.15`)**! If `same_genus=true`, `depth_log2_diff <= 0.15`, `shared_markers=0`, and `bp_b <= 600,000` into a clean main chromosome (`compl >= 75%, contam <= 3%`), merging can recover the full genome!
 3. TAXONOMY CONSISTENCY:
    - If both bins have classified families/genera, they MUST NOT conflict at phylum/class/order/family rank! Same genus/family is strong corroboration.
 4. MULTI-BINNER CORROBORATION (if `binner_cooccurrence` is present):
@@ -79,11 +79,11 @@ GOAL: Recruit genuine missing contigs of this organism from the unbinned pool (e
 
 STRICT RECRUITMENT RULES:
 1. PRECISION OVER RECALL: Adding even 150 kb of foreign DNA can push a 92%-complete HQ bin over 5% contamination and DESTROY it!
-2. BEST TARGETS:
+2. BEST TARGETS (in order of safety):
    - `recruit:missing_markers` (unbinned contigs carrying missing CheckM markers for this bin, ZERO duplicated markers, no taxonomy conflict, tight TNF & depth) — highest value, lowest risk!
-   - `recruit:strict` (very tight TNF_z <= 1.0, cos >= 0.96, GC within 2.5%, depth within 1.35x, zero duplicated markers, no taxonomy conflict) — great for closing 70-89% completeness gaps when `bp` added is reasonable (not doubling the genome!).
    - `recruit:binner_supported` (when ensemble binners are loaded: unbinned contigs that other binners agreed belong to this bin!).
-   - Be VERY CAUTIOUS with `recruit:moderate` — only use it if completeness is low (<80%), predicted contamination increases by <= 0.5%, AND post-recruit GC std, TNF coherence, and taxonomic purity stay just as tight!
+   - `recruit:strict` / `recruit:tax_confirmed`: ONLY use if `preview_recruit` shows a **meaningful CheckM completeness gain (>= +1.5%)** OR if `bp` added is modest (< 250 kb) AND depth/TNF/taxonomy are ultra-tight (`contam` unchanged, `gc_std` & `purity_by_rank` do NOT worsen)! Beware: in single-sample pooled-depth mode, recruiting >100 kb of marker-free contigs without completeness gain often pulls in closely related sister strains and adds contamination!
+   - Almost NEVER use `recruit:moderate` unless completeness is very low (<65%) and `preview_recruit` shows large completeness gain (+10%+) with 0% contamination increase.
 3. ALWAYS call `preview_recruit(bin_id, group)` before committing!
    - Check: Does `completeness` increase (or is meaningful matching genome bp recovered) while `contamination` stays <= 4.5% (or unchanged) AND `purity_by_rank` & `gc_std` do NOT degrade?
    - Beware of recruiting >1.5 Mb of marker-free contigs (often close relatives/plasmids/noise) unless `binner_supported` or tightly matched in depth+TNF+taxonomy!

@@ -541,11 +541,43 @@ class HarnessToolkit:
         qs = np.quantile(score, [0.5, 0.75, 0.9, 0.95, 0.99, 1.0])
         order = np.argsort(-score)
 
-        # Also register convenience outlier groups at z>2.5 and z>3.5
+        # Also register convenience outlier groups at z>2.5, z>3.5, and stealth_tail
         for thresh, tag in [(2.5, "z2.5"), (3.5, "z3.5")]:
             mask = score >= thresh
             if mask.any():
                 self.named_groups[f"outliers:{metric}:{tag}"] = set(int(x) for x in arr[mask])
+
+        # Register multi-signal stealth_tail (immune to backbone length-weighting masking!)
+        m_cur = self.ws.compute_metrics(arr)
+        dom_fam = m_cur.dominant_lineage.get("family", "")
+        dom_phy = m_cur.dominant_lineage.get("phylum", "")
+        fam_pur = m_cur.purity_by_rank.get("family", 0.0)
+        phy_pur = m_cur.purity_by_rank.get("phylum", 0.0)
+        clr_thresh = max(stats["clr_med"] + 3.2 * stats["clr_mad"], 6.2)
+        cos_sims = self.ws.tnf_norm[arr] @ stats["c_norm"]
+        stealth_idx: set[int] = set()
+        for pos_i in range(len(arr)):
+            idx_i = int(arr[pos_i])
+            c_dist = float(stats["clr_dists"][pos_i])
+            c_cos = float(cos_sims[pos_i])
+            d_dev = abs(float(stats["log2_depths"][pos_i] - stats["log2_depth_med"]))
+            g_dev = abs(float(self.ws.gc[idx_i] - stats["gc_med"]))
+            strong_comp = (c_dist >= clr_thresh and (c_cos < 0.92 or g_dev >= 0.04 or d_dev >= 0.7))
+            strong_depth_gc = (d_dev >= 1.3 and (g_dev >= 0.03 or c_dist >= stats["clr_med"] + 2.2 * stats["clr_mad"]))
+            strong_gc = (g_dev >= 0.075 and c_dist >= stats["clr_med"] + 2.0 * stats["clr_mad"])
+            tax_corr = False
+            tax_i = self.ws.taxonomy[idx_i]
+            if tax_i is not None and m_cur.classified_bp_frac >= 0.25:
+                if dom_phy and phy_pur >= 0.70 and tax_i[1] and tax_i[1] != dom_phy:
+                    if g_dev >= 0.025 or d_dev >= 0.5 or c_dist >= stats["clr_med"] + 1.8 * stats["clr_mad"]:
+                        tax_corr = True
+                elif dom_fam and fam_pur >= 0.65 and tax_i[4] and tax_i[4] != dom_fam:
+                    if g_dev >= 0.035 or d_dev >= 0.65 or c_dist >= stats["clr_med"] + 2.2 * stats["clr_mad"]:
+                        tax_corr = True
+            if strong_comp or strong_depth_gc or strong_gc or tax_corr:
+                stealth_idx.add(idx_i)
+        if stealth_idx:
+            self.named_groups["outliers:stealth_tail"] = stealth_idx
 
         top_list = []
         for pos in order[:top_n]:
@@ -573,7 +605,12 @@ class HarnessToolkit:
             "bp_ge_2.5": int(self.ws.lengths[arr[score >= 2.5]].sum()),
             "n_ge_3.5": int(np.sum(score >= 3.5)),
             "bp_ge_3.5": int(self.ws.lengths[arr[score >= 3.5]].sum()),
-            "registered_groups": [g for g in [f"outliers:{metric}:z2.5", f"outliers:{metric}:z3.5"] if g in self.named_groups],
+            "n_stealth_tail": len(stealth_idx),
+            "bp_stealth_tail": int(self.ws.lengths[list(stealth_idx)].sum()) if stealth_idx else 0,
+            "registered_groups": [
+                g for g in [f"outliers:{metric}:z2.5", f"outliers:{metric}:z3.5", "outliers:stealth_tail"]
+                if g in self.named_groups
+            ],
             "top_outliers": top_list,
         }
 
@@ -894,18 +931,25 @@ class HarnessToolkit:
             clr_dist = float(np.linalg.norm(info_a["c_clr"] - info_b["c_clr"]))
             gc_diff = abs(info_a["gc"] - info_b["gc"])
             d_diff = abs(info_a["l2d"] - info_b["l2d"])
-            # Fast pre-filter for speed
-            if tnf_cos < 0.90 or gc_diff > 0.08:
-                continue
-            # Quick marker complementarity score
+            same_gen = bool(info_a["genus"] and info_a["genus"] == info_b["genus"])
             shared = len(info_a["markers"] & info_b["markers"])
-            # Rank score favoring close TNF/GC/depth and low marker overlap
-            rank_score = tnf_cos - 0.04 * clr_dist - 2.0 * gc_diff - 0.05 * d_diff - 0.015 * shared
-            scored.append((rank_score, bid, tnf_cos, clr_dist, gc_diff, d_diff, shared))
+            # Also allow same-genus + near-identical depth chromid/megaplasmid matches (4-8% GC shift)
+            is_chromid_match = (
+                same_gen and d_diff <= 0.25 and shared == 0 and tnf_cos >= 0.85 and gc_diff <= 0.09
+                and (info_b["compl"] < 15.0 or info_a["compl"] < 15.0)
+            )
+            if not is_chromid_match and (tnf_cos < 0.90 or gc_diff > 0.08):
+                continue
+            rank_score = (
+                tnf_cos - 0.04 * clr_dist - 1.8 * gc_diff - 0.08 * d_diff - 0.015 * shared
+                + (0.12 if same_gen else 0.0)
+                + (0.18 if is_chromid_match else 0.0)
+            )
+            scored.append((rank_score, bid, tnf_cos, clr_dist, gc_diff, d_diff, shared, is_chromid_match))
 
         scored.sort(key=lambda x: -x[0])
         candidates = []
-        for _, bid, tnf_cos, clr_dist, gc_diff, d_diff, shared in scored[:top_n]:
+        for _, bid, tnf_cos, clr_dist, gc_diff, d_diff, shared, is_chromid in scored[:top_n]:
             info_b = self._bin_centroid_cache[bid]
             merged_ms = self.ws.score_markers(members_a | self.ws.bin_to_contigs[bid])
             # Optional binner co-occurrence check
@@ -931,6 +975,7 @@ class HarnessToolkit:
                 "genus_b": info_b["genus"],
                 "same_genus": bool(info_a["genus"] and info_a["genus"] == info_b["genus"]),
                 "same_family": bool(info_a["family"] and info_a["family"] == info_b["family"]),
+                "chromid_or_plasmid_match": is_chromid,
                 "shared_markers": shared,
                 "merged_compl": round(merged_ms["completeness"], 2),
                 "merged_contam": round(merged_ms["contamination"], 2),
@@ -1064,13 +1109,18 @@ class HarnessToolkit:
             cs = float(cos_sims[u_pos])
 
             if not dup_m and not tax_conflict:
-                if new_m and tz <= 1.5 and d_dev <= 0.55:
+                if new_m and tz <= 1.4 and d_dev <= 0.45:
                     missing_marker_clean.add(idx)
-                if tz <= 1.0 and d_dev <= 0.45 and gc_d <= 0.025 and cs >= 0.96:
-                    strict_clean.add(idx)
-                if high_genus_purity and tax is not None and ((dom_sp and tax[6] == dom_sp) or (dom_gen and tax[5] == dom_gen)) and tz <= 1.5 and d_dev <= 0.55 and gc_d <= 0.03 and cs >= 0.95:
+                # In single-sample pooled-depth mode, keep strict recruitment ultra-tight to avoid sister strains
+                if self.ws.n_samples == 1:
+                    if tz <= 0.8 and d_dev <= 0.25 and gc_d <= 0.015 and cs >= 0.975 and self.ws.lengths[idx] >= 2000:
+                        strict_clean.add(idx)
+                else:
+                    if tz <= 1.0 and d_dev <= 0.45 and gc_d <= 0.025 and cs >= 0.96:
+                        strict_clean.add(idx)
+                if high_genus_purity and tax is not None and ((dom_sp and tax[6] == dom_sp) or (dom_gen and tax[5] == dom_gen)) and tz <= 1.1 and d_dev <= 0.30 and gc_d <= 0.02 and cs >= 0.965:
                     tax_confirmed.add(idx)
-                if tz <= 1.6 and d_dev <= 0.65 and gc_d <= 0.035 and cs >= 0.94:
+                if tz <= 1.5 and d_dev <= 0.55 and gc_d <= 0.03 and cs >= 0.945:
                     moderate_clean.add(idx)
                 if n_binner_match >= 1 and tz <= 1.8 and d_dev <= 0.7:
                     binner_supported.add(idx)

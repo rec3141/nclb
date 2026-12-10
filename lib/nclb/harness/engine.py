@@ -16,6 +16,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -115,6 +116,8 @@ class RefinementEngine:
         if not self.config.only_flagged_phase1:
             return True
         if m.contamination >= self.config.phase1_contam_threshold:
+            return True
+        if m.outlier_tail_frac >= 0.035:
             return True
         if m.classified_bp_frac >= 0.15:
             if m.purity_by_rank.get("phylum", 1.0) < 0.92:
@@ -289,12 +292,22 @@ class RefinementEngine:
             mc = probe_tk.find_merge_candidates(bid, top_n=3)
             plausible = [
                 c for c in mc.get("candidates", [])
-                if c["tnf_cos"] >= 0.965
-                and c["gc_diff"] <= 0.035
-                and c["merged_contam"] <= 6.0
+                if c["merged_contam"] <= 6.0
                 and (
-                    c["compl_gain_vs_best"] >= 2.0
-                    or (c["tnf_cos"] >= 0.985 and c["gc_diff"] <= 0.02 and c["depth_log2_diff"] <= 0.5 and c["bp_b"] >= 150_000 and c["shared_markers"] == 0)
+                    (
+                        c["tnf_cos"] >= 0.965
+                        and c["gc_diff"] <= 0.035
+                        and (
+                            c["compl_gain_vs_best"] >= 2.0
+                            or (c["tnf_cos"] >= 0.985 and c["gc_diff"] <= 0.02 and c["depth_log2_diff"] <= 0.5 and c["bp_b"] >= 150_000 and c["shared_markers"] == 0)
+                        )
+                    )
+                    or (
+                        c.get("chromid_or_plasmid_match")
+                        and c["depth_log2_diff"] <= 0.18
+                        and c["same_genus"]
+                        and c["shared_markers"] == 0
+                    )
                 )
             ]
             if plausible:
@@ -384,20 +397,37 @@ class RefinementEngine:
         if self.config.max_bins_p3 is not None:
             candidates = candidates[: self.config.max_bins_p3]
 
-        self._log(f"[Phase 3: Recruit] {len(candidates)} clean incomplete bins have unbinned recruitment candidates")
+        self._log(f"[Phase 3: Recruit] {len(candidates)} clean incomplete bins have unbinned recruitment candidates (workers={min(self.config.max_workers, 6)})")
 
-        results = []
-        for i, (_, bid, _) in enumerate(candidates, 1):
-            if bid not in self.ws.bin_to_contigs:
-                continue
-            try:
-                self.budget.check_budget()
-            except BudgetExceededError:
-                self._log(f"  [P3] Budget cap reached at ${self.budget.spent_usd:.2f}; stopping Phase 3.")
-                break
+        ws_lock = threading.Lock()
 
-            m = self.ws.bin_metrics(bid)
-            toolkit = HarnessToolkit(self.ws, phase="recruit")
+        class _LockedToolkit:
+            """Serializes millisecond workspace access across parallel Phase 3 workers."""
+            def __init__(self, inner: HarnessToolkit):
+                self._inner = inner
+
+            def __getattr__(self, name: str):
+                return getattr(self._inner, name)
+
+            @property
+            def finished(self) -> bool:
+                return self._inner.finished
+
+            @property
+            def finish_payload(self):
+                return self._inner.finish_payload
+
+            def dispatch(self, name: str, args: dict) -> dict:
+                with ws_lock:
+                    return self._inner.dispatch(name, args)
+
+        def _p3_worker(item: tuple[float, str, BinMetrics]) -> Optional[dict]:
+            _, bid, _ = item
+            with ws_lock:
+                if bid not in self.ws.bin_to_contigs:
+                    return None
+                m = self.ws.bin_metrics(bid)
+                toolkit = _LockedToolkit(HarnessToolkit(self.ws, phase="recruit"))
             model = self._select_model("recruit", m)
             prompt = build_recruit_prompt(bid, m.to_compact_dict())
             res = self.runner.run_session(
@@ -407,20 +437,41 @@ class RefinementEngine:
                 toolkit=toolkit,
                 max_turns=self.config.max_turns_p3,
             )
+            with ws_lock:
+                after_m = self.ws.bin_metrics(bid).to_compact_dict() if bid in self.ws.bin_to_contigs else m.to_compact_dict()
             res["phase"] = "phase3_recruit"
             res["bin_id"] = bid
             res["before"] = m.to_compact_dict()
-            res["after"] = self.ws.bin_metrics(bid).to_compact_dict()
-            results.append(res)
-            self.sessions_log.append(res)
-            self._append_jsonl(res)
-            a = res["after"]
-            self._log(
-                f"  [P3 {i:3d}/{len(candidates)}] {bid:35s} | "
-                f"C={m.completeness:5.1f}%->{a['completeness']:5.1f}% "
-                f"X={m.contamination:4.1f}%->{a['contamination']:4.1f}% | "
-                f"{res['verdict']:14s} (${res['cost_usd']:.4f} | total ${self.budget.spent_usd:.2f})"
-            )
+            res["after"] = after_m
+            return res
+
+        results = []
+        done = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(self.config.max_workers, 6)) as ex:
+            futures = {ex.submit(_p3_worker, item): item[1] for item in candidates}
+            for fut in concurrent.futures.as_completed(futures):
+                bid = futures[fut]
+                done += 1
+                try:
+                    res = fut.result()
+                    if res is None:
+                        continue
+                    results.append(res)
+                    self.sessions_log.append(res)
+                    self._append_jsonl(res)
+                    b = res["before"]
+                    a = res["after"]
+                    self._log(
+                        f"  [P3 {done:3d}/{len(candidates)}] {bid:35s} | "
+                        f"C={b['completeness']:5.1f}%->{a['completeness']:5.1f}% "
+                        f"X={b['contamination']:4.1f}%->{a['contamination']:4.1f}% | "
+                        f"{res['verdict']:14s} (${res['cost_usd']:.4f} | total ${self.budget.spent_usd:.2f})"
+                    )
+                except BudgetExceededError:
+                    self._log(f"  [P3] Budget cap reached at ${self.budget.spent_usd:.2f}; stopping Phase 3.")
+                    break
+                except Exception as e:
+                    self._log(f"  [P3 ERROR] {bid}: {type(e).__name__}: {e}")
 
         self._log(f"[Phase 3 DONE] {len(results)} recruitment sessions in {time.time()-t0:.1f}s | spend=${self.budget.spent_usd:.2f}")
         return results

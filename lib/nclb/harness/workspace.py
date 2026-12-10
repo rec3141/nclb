@@ -62,6 +62,11 @@ class BinMetrics:
     top_families: list[dict] = field(default_factory=list)
     top_genera: list[dict] = field(default_factory=list)
 
+    # Unweighted tail-outlier summary (catches stealth contamination hidden by a large backbone contig!)
+    outlier_tail_n: int = 0
+    outlier_tail_bp: int = 0
+    outlier_tail_frac: float = 0.0
+
     # Diagnostic flags (purely factual summaries of observable metrics)
     flags: list[str] = field(default_factory=list)
 
@@ -93,6 +98,9 @@ class BinMetrics:
             "top_phyla": self.top_phyla[:4],
             "top_families": self.top_families[:5],
             "top_genera": self.top_genera[:6],
+            "outlier_tail_n": self.outlier_tail_n,
+            "outlier_tail_bp": self.outlier_tail_bp,
+            "outlier_tail_frac": round(self.outlier_tail_frac, 3),
             "flags": self.flags,
         }
         if self.cov_corr_mean is not None:
@@ -655,12 +663,52 @@ class MetagenomeWorkspace:
                 for t, bp in items
             ]
 
+        # Compute stealth outlier tail (immune to backbone length-weighting masking!)
+        clr_med = _weighted_quantile(clr_dists, w, 0.5)
+        clr_mad = max(_weighted_quantile(np.abs(clr_dists - clr_med), w, 0.5) * 1.4826, 0.45)
+        gc_med = _weighted_quantile(gcs, w, 0.5)
+        dom_fam = dominant_lineage.get("family", "")
+        dom_phy = dominant_lineage.get("phylum", "")
+        fam_pur = purity_by_rank.get("family", 0.0)
+        phy_pur = purity_by_rank.get("phylum", 0.0)
+
+        tail_mask = np.zeros(n, dtype=bool)
+        if n >= 5:
+            clr_thresh = max(clr_med + 3.2 * clr_mad, 6.2)
+            for pos_i in range(n):
+                idx_i = int(arr[pos_i])
+                c_dist = float(clr_dists[pos_i])
+                c_cos = float(cos_sims[pos_i])
+                d_dev = abs(float(log2_d[pos_i] - log2_med))
+                g_dev = abs(float(gcs[pos_i] - gc_med))
+                # Strong compositional/depth outlier OR taxonomic mismatch corroborated by compositional/depth shift
+                strong_comp = (c_dist >= clr_thresh and (c_cos < 0.92 or g_dev >= 0.04 or d_dev >= 0.7))
+                strong_depth_gc = (d_dev >= 1.3 and (g_dev >= 0.03 or c_dist >= clr_med + 2.2 * clr_mad))
+                strong_gc = (g_dev >= 0.075 and c_dist >= clr_med + 2.0 * clr_mad)
+                tax_corr = False
+                tax_i = self.taxonomy[idx_i]
+                if tax_i is not None and classified_bp_frac >= 0.25:
+                    if dom_phy and phy_pur >= 0.70 and tax_i[1] and tax_i[1] != dom_phy:
+                        if g_dev >= 0.025 or d_dev >= 0.5 or c_dist >= clr_med + 1.8 * clr_mad:
+                            tax_corr = True
+                    elif dom_fam and fam_pur >= 0.65 and tax_i[4] and tax_i[4] != dom_fam:
+                        if g_dev >= 0.035 or d_dev >= 0.65 or c_dist >= clr_med + 2.2 * clr_mad:
+                            tax_corr = True
+                if strong_comp or strong_depth_gc or strong_gc or tax_corr:
+                    tail_mask[pos_i] = True
+
+        outlier_tail_n = int(tail_mask.sum())
+        outlier_tail_bp = int(lens[tail_mask].sum()) if outlier_tail_n > 0 else 0
+        outlier_tail_frac = outlier_tail_bp / max(total_bp, 1)
+
         # Diagnostic flags
         flags = []
         if cont >= 10.0:
             flags.append("HIGH_MARKER_CONTAM")
         elif cont >= 5.0:
             flags.append("MODERATE_MARKER_CONTAM")
+        if outlier_tail_frac >= 0.035:
+            flags.append("STEALTH_OUTLIER_TAIL")
         if classified_bp_frac >= 0.15:
             if purity_by_rank.get("phylum", 1.0) < 0.85:
                 flags.append("PHYLUM_CHIMERA")
@@ -711,6 +759,9 @@ class MetagenomeWorkspace:
             top_phyla=_top_taxa(RANK_IDX["phylum"], 5),
             top_families=_top_taxa(RANK_IDX["family"], 6),
             top_genera=_top_taxa(RANK_IDX["genus"], 8),
+            outlier_tail_n=outlier_tail_n,
+            outlier_tail_bp=outlier_tail_bp,
+            outlier_tail_frac=outlier_tail_frac,
             flags=flags,
         )
 
