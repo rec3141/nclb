@@ -51,6 +51,7 @@ def main():
     p.add_argument("--no-p1", action="store_true")
     p.add_argument("--no-p2", action="store_true")
     p.add_argument("--no-p3", action="store_true")
+    p.add_argument("--p1-rounds", type=int, default=2, help="Max recursive Phase 1 rounds for split daughters")
     p.add_argument("--run-rescue", action="store_true", help="Enable Phase 4 LLM unbinned-bin rescue (ensemble mode)")
     p.add_argument("--max-p4", type=int, default=None)
     p.add_argument("--all-bins-p1", action="store_true", help="Inspect ALL bins >= min-bin-bp in P1, not just flagged ones")
@@ -94,6 +95,7 @@ def main():
         run_phase1=not args.no_p1,
         run_phase2=not args.no_p2,
         run_phase3=not args.no_p3,
+        max_p1_rounds=args.p1_rounds,
         run_phase4_rescue=args.run_rescue,
         only_flagged_phase1=not args.all_bins_p1,
         max_bins_p1=args.max_p1,

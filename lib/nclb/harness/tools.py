@@ -234,6 +234,21 @@ class HarnessToolkit:
         if m.duplicated_markers:
             top_dups = sorted(m.duplicated_markers.items(), key=lambda kv: (-kv[1], kv[0]))[:15]
             d["top_duplicated_markers"] = {k: v for k, v in top_dups}
+        # Show top 5 largest contigs (immediately reveals mega-contig / complete chromosome backbones!)
+        arr = self._get_bin_arr(bin_id)
+        if len(arr) > 0:
+            top_pos = np.argsort(-self.ws.lengths[arr])[:5]
+            d["largest_contigs"] = [
+                {
+                    "contig": str(self.ws.names[int(arr[p])]),
+                    "len": int(self.ws.lengths[int(arr[p])]),
+                    "gc": round(float(self.ws.gc[int(arr[p])]), 4),
+                    "depth": round(float(self.ws.mean_depth[int(arr[p])]), 2),
+                    "n_markers": len(self.ws.markers[int(arr[p])]),
+                    "tax": self._tax_str(int(arr[p]), "species"),
+                }
+                for p in top_pos
+            ]
         return d
 
     def analyze_bin_structure(
@@ -242,7 +257,7 @@ class HarnessToolkit:
         feature_space: str = "joint",
         method: str = "gmm",
         k: Optional[int] = None,
-        max_k: int = 4,
+        max_k: int = 6,
     ) -> dict:
         """Cluster contigs inside bin_id in CLR-TNF, depth, or joint feature space.
 
@@ -280,7 +295,7 @@ class HarnessToolkit:
         else:
             X = np.hstack([tnf_feat * 1.5, gc_feat * 0.8, depth_feat * 1.2])
 
-        max_k = min(max_k, max(2, n // 4))
+        max_k = min(max(max_k, k or 2), 10, max(2, n // 4))
         ks = [k] if (k is not None and 2 <= k <= max_k) else list(range(2, max_k + 1))
 
         # Baseline 1-component GMM BIC to quantify unimodal vs multimodal evidence
@@ -1005,8 +1020,11 @@ class HarnessToolkit:
         # Categorize candidates into clean selectable tiers
         missing_marker_clean: set[int] = set()
         strict_clean: set[int] = set()
+        tax_confirmed: set[int] = set()
         moderate_clean: set[int] = set()
         binner_supported: set[int] = set()
+        dom_sp = m_bin.dominant_lineage.get("species", "")
+        high_genus_purity = m_bin.classified_bp_frac >= 0.30 and m_bin.purity_by_rank.get("genus", 0.0) >= 0.85
 
         # Precompute bin's majority binner labels if ensemble
         bin_binner_maj = {}
@@ -1050,6 +1068,8 @@ class HarnessToolkit:
                     missing_marker_clean.add(idx)
                 if tz <= 1.0 and d_dev <= 0.45 and gc_d <= 0.025 and cs >= 0.96:
                     strict_clean.add(idx)
+                if high_genus_purity and tax is not None and ((dom_sp and tax[6] == dom_sp) or (dom_gen and tax[5] == dom_gen)) and tz <= 1.5 and d_dev <= 0.55 and gc_d <= 0.03 and cs >= 0.95:
+                    tax_confirmed.add(idx)
                 if tz <= 1.6 and d_dev <= 0.65 and gc_d <= 0.035 and cs >= 0.94:
                     moderate_clean.add(idx)
                 if n_binner_match >= 1 and tz <= 1.8 and d_dev <= 0.7:
@@ -1065,6 +1085,7 @@ class HarnessToolkit:
         for gname, gset in [
             ("recruit:missing_markers", missing_marker_clean),
             ("recruit:strict", strict_clean),
+            ("recruit:tax_confirmed", tax_confirmed),
             ("recruit:moderate", moderate_clean),
             ("recruit:binner_supported", binner_supported),
         ]:

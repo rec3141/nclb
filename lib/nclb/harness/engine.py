@@ -48,9 +48,10 @@ class RefinementConfig:
     # Budget & execution
     max_budget_usd: float = 20.0
     max_workers: int = 8
-    max_turns_p1: int = 10
+    max_turns_p1: int = 12
     max_turns_p2: int = 6
     max_turns_p3: int = 6
+    max_p1_rounds: int = 2                # Recursive Phase 1 pass on still-contaminated split daughters!
 
     # Scope & triage (purely observable thresholds — zero ground truth!)
     min_bin_bp: int = 200_000
@@ -177,8 +178,9 @@ class RefinementEngine:
             scoped = BinScopedWorkspace(self.ws, bid)
             toolkit = HarnessToolkit(scoped, phase="purify_split")
             model = self._select_model("purify_split", m)
+            init_card = toolkit.inspect_bin(bid)
             prompt = build_purify_split_prompt(
-                bid, m.to_compact_dict(), has_extra_binners=bool(self.ws.binner_votes)
+                bid, init_card, has_extra_binners=bool(self.ws.binner_votes)
             )
             res = self.runner.run_session(
                 model=model,
@@ -201,36 +203,59 @@ class RefinementEngine:
             return scoped, res
 
         results = []
-        done = 0
-        with concurrent.futures.ThreadPoolExecutor(max_workers=self.config.max_workers) as ex:
-            futures = {ex.submit(_worker, item): item[1] for item in candidates}
-            for fut in concurrent.futures.as_completed(futures):
-                bid = futures[fut]
-                done += 1
-                try:
-                    scoped, res = fut.result()
-                    scoped.commit_to_parent()
-                    results.append(res)
-                    self.sessions_log.append(res)
-                    self._append_jsonl(res)
-                    b = res["before"]
-                    after_str = ", ".join(
-                        f"{fb}(C={fm['completeness']:.0f}% X={fm['contamination']:.1f}%)"
-                        for fb, fm in res["final_local_bins"].items()
-                    )
-                    self._log(
-                        f"  [P1 {done:3d}/{len(candidates)}] {bid:35s} | "
-                        f"before C={b['completeness']:5.1f}% X={b['contamination']:5.1f}% -> "
-                        f"{res['verdict']:14s} [{after_str[:70]}] "
-                        f"({res['turns']}t/{res['tool_calls']}tc ${res['cost_usd']:.4f} | total ${self.budget.spent_usd:.2f})"
-                    )
-                except BudgetExceededError:
-                    self._log(f"  [P1] Budget cap reached at ${self.budget.spent_usd:.2f}; stopping Phase 1.")
-                    break
-                except Exception as e:
-                    self._log(f"  [P1 ERROR] {bid}: {type(e).__name__}: {e}")
+        round_candidates = candidates
+        for p1_round in range(1, self.config.max_p1_rounds + 1):
+            if not round_candidates:
+                break
+            if p1_round > 1:
+                self._log(f"[Phase 1 Round {p1_round}: Recursive Split/Purify] {len(round_candidates)} newly split contaminated daughters")
+            done = 0
+            next_round_bins: list[str] = []
+            with concurrent.futures.ThreadPoolExecutor(max_workers=self.config.max_workers) as ex:
+                futures = {ex.submit(_worker, item): item[1] for item in round_candidates}
+                for fut in concurrent.futures.as_completed(futures):
+                    bid = futures[fut]
+                    done += 1
+                    try:
+                        scoped, res = fut.result()
+                        commit_info = scoped.commit_to_parent()
+                        res["p1_round"] = p1_round
+                        results.append(res)
+                        self.sessions_log.append(res)
+                        self._append_jsonl(res)
+                        # Queue any newly split daughters that are still contaminated for next round!
+                        if len(commit_info["final_bins"]) > 1:
+                            for fb in commit_info["final_bins"]:
+                                if fb in self.ws.bin_to_contigs:
+                                    fm = self.ws.bin_metrics(fb)
+                                    if fm.total_bp >= self.config.min_bin_bp and fm.contamination >= 6.0:
+                                        next_round_bins.append(fb)
+                        b = res["before"]
+                        after_str = ", ".join(
+                            f"{fb}(C={fm['completeness']:.0f}% X={fm['contamination']:.1f}%)"
+                            for fb, fm in res["final_local_bins"].items()
+                        )
+                        self._log(
+                            f"  [P1r{p1_round} {done:3d}/{len(round_candidates)}] {bid:35s} | "
+                            f"before C={b['completeness']:5.1f}% X={b['contamination']:5.1f}% -> "
+                            f"{res['verdict']:14s} [{after_str[:70]}] "
+                            f"({res['turns']}t/{res['tool_calls']}tc ${res['cost_usd']:.4f} | total ${self.budget.spent_usd:.2f})"
+                        )
+                    except BudgetExceededError:
+                        self._log(f"  [P1] Budget cap reached at ${self.budget.spent_usd:.2f}; stopping Phase 1.")
+                        next_round_bins = []
+                        break
+                    except Exception as e:
+                        self._log(f"  [P1 ERROR] {bid}: {type(e).__name__}: {e}")
 
-        self._log(f"[Phase 1 DONE] {len(results)} bins processed in {time.time()-t0:.1f}s | spend=${self.budget.spent_usd:.2f}")
+            round_candidates = []
+            for fb in sorted(set(next_round_bins)):
+                if fb in self.ws.bin_to_contigs:
+                    fm = self.ws.bin_metrics(fb)
+                    round_candidates.append((fm.contamination * 2.0 + fm.completeness * 0.3, fb, fm))
+            round_candidates.sort(key=lambda x: -x[0])
+
+        self._log(f"[Phase 1 DONE] {len(results)} sessions across up to {self.config.max_p1_rounds} rounds in {time.time()-t0:.1f}s | spend=${self.budget.spent_usd:.2f}")
         return results
 
     # ------------------------------------------------------------------
@@ -267,7 +292,10 @@ class RefinementEngine:
                 if c["tnf_cos"] >= 0.965
                 and c["gc_diff"] <= 0.035
                 and c["merged_contam"] <= 6.0
-                and c["compl_gain_vs_best"] >= 4.0
+                and (
+                    c["compl_gain_vs_best"] >= 2.0
+                    or (c["tnf_cos"] >= 0.985 and c["gc_diff"] <= 0.02 and c["depth_log2_diff"] <= 0.5 and c["bp_b"] >= 150_000 and c["shared_markers"] == 0)
+                )
             ]
             if plausible:
                 best_gain = max(c["compl_gain_vs_best"] for c in plausible)
