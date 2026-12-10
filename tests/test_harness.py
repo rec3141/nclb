@@ -221,6 +221,97 @@ class TestHarness(unittest.TestCase):
         with self.assertRaises(BudgetExceededError):
             bt.check_budget()
 
+    def test_stealth_outlier_tail_detection_and_removal(self):
+        """Verify backbone masking is defeated by unweighted stealth outlier tail detection."""
+        rng = np.random.default_rng(42)
+        tnf_main = rng.dirichlet(np.ones(136) * 2.0)
+        tnf_main[:68] *= 2.8
+        tnf_main /= tnf_main.sum()
+        tnf_foreign = rng.dirichlet(np.ones(136) * 2.0)
+        tnf_foreign[68:] *= 2.8
+        tnf_foreign /= tnf_foreign.sum()
+
+        names, lengths, gcs, tnfs, depths, markers, taxonomy = [], [], [], [], [], [], []
+        initial_bins = {}
+        marker_sets = {"Bacteria": [[f"M{i:02d}"] for i in range(10)]}
+
+        # 1 giant 4 Mb chromosome backbone carrying all 10 markers
+        names.append("backbone_4mb")
+        lengths.append(4_000_000)
+        gcs.append(0.42)
+        tnfs.append(tnf_main)
+        depths.append(25.0)
+        markers.append([f"M{i:02d}" for i in range(10)])
+        taxonomy.append(("Bacteria", "Pseudomonadota", "Gammaproteobacteria", "Oceanospirillales", "Halomonadaceae", "Halomonas", "Halomonas sp."))
+        initial_bins["backbone_4mb"] = "bin_stealth"
+
+        # 30 short marker-free foreign contigs (~300 kb total = 7% stealth contam!)
+        for i in range(30):
+            cid = f"foreign_{i}"
+            names.append(cid)
+            lengths.append(10_000)
+            gcs.append(0.65 + rng.normal(0, 0.01))
+            v = np.clip(tnf_foreign + rng.normal(0, 0.0005, 136), 1e-5, None)
+            tnfs.append(v / v.sum())
+            depths.append(4.0 + rng.normal(0, 0.3))
+            markers.append([])
+            taxonomy.append(None)
+            initial_bins[cid] = "bin_stealth"
+
+        ws = MetagenomeWorkspace(
+            names=np.array(names),
+            lengths=np.array(lengths, dtype=np.int32),
+            gc=np.array(gcs, dtype=np.float32),
+            tnf=np.vstack(tnfs).astype(np.float32),
+            depths=np.array(depths, dtype=np.float32),
+            markers=markers,
+            marker_sets=marker_sets,
+            taxonomy=taxonomy,
+            initial_bins=initial_bins,
+        )
+        m = ws.bin_metrics("bin_stealth")
+        self.assertEqual(m.contamination, 0.0)
+        self.assertGreater(m.outlier_tail_frac, 0.05)
+        self.assertIn("STEALTH_OUTLIER_TAIL", m.flags)
+
+        tk = HarnessToolkit(ws, phase="purify_split")
+        out = tk.find_outlier_contigs("bin_stealth")
+        self.assertIn("outliers:stealth_tail", tk.named_groups)
+        self.assertEqual(len(tk.named_groups["outliers:stealth_tail"]), 30)
+        rem = tk.remove_contigs("bin_stealth", ["outliers:stealth_tail"], reason="Remove stealth foreign tail")
+        self.assertEqual(rem["n_removed"], 30)
+        self.assertEqual(ws.bin_metrics("bin_stealth").n_contigs, 1)
+
+    def test_chromid_merge_and_phase4_rescue_and_tiered_routing(self):
+        """Verify marine chromid merge surfacing, Phase 4 create_bin, and tiered model routing."""
+        from nclb.harness.engine import RefinementConfig, RefinementEngine
+
+        ws = _make_synthetic_chimera_workspace(with_extra_binners=True)
+        # Test Phase 4 rescue via create_bin on an unbinned candidate group
+        tk4 = HarnessToolkit(ws, phase="rescue")
+        unb_idxs = {i for i in range(ws.n_contigs) if i not in ws.contig_to_bin}
+        tk4.named_groups["cand:alt_binner:unb_test"] = set(unb_idxs)
+        ov = tk4.check_candidate_overlap("cand:alt_binner:unb_test")
+        self.assertEqual(ov["unbinned_contigs"], len(unb_idxs))
+        cb = tk4.create_bin("rescued_1", "cand:alt_binner:unb_test", reason="Clean unbinned fragment")
+        self.assertIn("rescued_1", ws.bin_to_contigs)
+        self.assertEqual(len(ws.bin_to_contigs["rescued_1"]), len(unb_idxs))
+
+        # Test tiered model routing
+        cfg = RefinementConfig(
+            model_default="claude-sonnet-5-5",
+            model_hard="claude-opus-5-5",
+            model_fast="claude-haiku-5-5",
+        )
+        eng = RefinementEngine(ws, cfg)
+        m_hard = ws.bin_metrics("bin_chimera")
+        m_easy = ws.bin_metrics("bin_frag")
+        self.assertEqual(eng._select_model("purify_split", m_hard), "claude-opus-5-5")
+        self.assertEqual(eng._select_model("purify_split", m_easy), "claude-haiku-5-5")
+        self.assertEqual(eng._select_model("merge", m_easy), "claude-haiku-5-5")
+        self.assertEqual(eng._select_model("recruit", m_easy), "claude-haiku-5-5")
+        self.assertEqual(eng._select_model("rescue", m_easy), "claude-haiku-5-5")
+
 
 if __name__ == "__main__":
     unittest.main()

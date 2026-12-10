@@ -135,13 +135,14 @@ GOAL: Decide whether to ADOPT this candidate as a new clean MAG bin (`create_bin
 
 RULES:
 1. Call `check_candidate_overlap(group)` first.
-2. ADOPT (`create_bin`) when the unbinned portion is a clean, distinct genome:
-   - `unbinned_bp >= 200,000`
+2. ADOPT (`create_bin`) when the unbinned portion is a clean, distinct genome or strain:
+   - `unbinned_bp >= 200,000` and `< 40%` of candidate bp is already binned (`already_binned_bp_by_bin`)
    - `completeness >= 45%` and `contamination <= 8%` (ideally <= 5%!)
    - Tight composition (`gc_std <= 0.045`, `tnf_cos_mean >= 0.93`) and consistent taxonomy (`phylum` purity >= 0.85 if classified >= 15%)
-   - NOT already mostly binned inside an existing bin!
-3. If `already_binned_bp_by_bin` or `nearest_existing_bins` shows an existing incomplete bin with high TNF similarity (>= 0.975), matching GC/taxonomy, and complementary markers (0-2 shared), you may create the bin and merge OR reject if it would duplicate an already-complete bin!
-4. REJECT (`finish("no_safe_action", ...)`) if it is contaminated (>10% contam), chimeric, or redundant with an existing complete bin.
+3. CRITICAL BIOLOGY — CO-OCCURRING STRAINS ARE NOT DUPLICATES:
+   - Contigs are disjoint assembled DNA sequences! If a candidate consists of >=60% UNBINNED contigs carrying their own independent single-copy marker complement (e.g., 50-95% completeness, <=8% contamination), then high TNF cosine (0.99+) and many shared marker *names* with an existing complete bin means it is a **distinct co-occurring sister strain** (often at different sequencing depth), NOT a duplicate! ADOPT IT via `create_bin`!
+   - Only reject for redundancy if >40% of its actual contigs/bp are ALREADY assigned to an existing bin, OR if it is an incomplete fragment (<50% complete) with 0-2 shared markers that should instead be merged with a matching incomplete bin.
+4. REJECT (`finish("no_safe_action", ...)`) if it is contaminated (>10% contam), chimeric, or >40% of its bp is already inside existing bins.
 """
 
 
