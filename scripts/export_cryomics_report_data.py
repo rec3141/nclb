@@ -210,7 +210,99 @@ def main() -> None:
         })
     write_csv(DATA_DIR / "ablations.csv", list(abl_rows[0].keys()), abl_rows)
 
-    # 5. Generate clean 1200x800 social/index thumbnail using Cryomics Lab palette
+    # 5. cami3.csv (strictly frozen out-of-sample CAMI III Human Gut Toy benchmark)
+    c3_root = Path("/data/scratch/nclb_cami3_runs")
+    c3_raw = json.loads((c3_root / "raw_baselines.json").read_text())["raw_binners"]
+    c3_rows = []
+    # Raw single & ensemble baselines
+    raw_specs = [
+        ("raw_maxbin", "MaxBin 2 (raw)", "raw_single", "—"),
+        ("raw_lorbin", "LorBin (raw)", "raw_single", "—"),
+        ("raw_vamb", "VAMB (raw)", "raw_single", "—"),
+        ("raw_semibin", "SemiBin2 (raw)", "raw_single", "—"),
+        ("raw_metabat", "MetaBAT 2 (raw)", "raw_single", "—"),
+        ("raw_dastool", "DAS Tool (5-binner)", "raw_ensemble", "—"),
+        ("raw_binette", "Binette (CheckM2 5-binner)", "raw_ensemble", "—"),
+    ]
+    for rkey, label, mode, model in raw_specs:
+        bkey = rkey.replace("raw_", "")
+        ev = c3_raw[bkey]
+        c3_rows.append({
+            "run": rkey,
+            "label": label,
+            "mode": mode,
+            "model": model,
+            "taxonomy": "—",
+            "spend_usd": "0.00",
+            "bins": ev["n_bins"],
+            "hq": ev["unique_genomes_hq"],
+            "q70": ev["unique_genomes_q70"],
+            "mq": ev["unique_genomes_mq"],
+            "purity": f"{ev['bp_weighted_purity']:.6f}",
+            "comp": f"{ev['bp_weighted_completeness']:.6f}",
+            "f1": f"{ev['bp_f1']:.6f}",
+            "med_x": f"{ev['median_contamination']:.6f}",
+            "contam_gt5": ev["n_contam_gt5"],
+            "split": ev["n_split_genomes"],
+            "correct_bp": f"{ev['correct_bp_frac']:.6f}",
+            "gained_hq": 0,
+            "lost_hq": 0,
+            "improved_q5": 0,
+            "regressed_q5": 0,
+        })
+    # LLM-refined runs (frozen at commit 148bc05)
+    c3_llm_specs = [
+        ("cami3_maxbin_haiku", "MaxBin 2 + Haiku 5.5", "llm_single", "Haiku 5.5", "Kraken 2", "cami3_eval.json", None),
+        ("cami3_vamb_notax_tiered", "VAMB + NCLB (no taxonomy)", "llm_notax", "Tiered 5.5", "None (ablation)", "cami3_eval.json", None),
+        ("cami3_vamb_tiered", "VAMB + NCLB (+Kraken 2)", "llm_single", "Tiered 5.5", "Kraken 2", "cami3_eval.json", None),
+        ("cami3_binette_tiered", "Binette + NCLB", "llm_single", "Tiered 5.5", "Kraken 2", "cami3_eval.json", None),
+        ("cami3_ensemble_binette_tiered", "Binette Ensemble + NCLB", "llm_ensemble", "Tiered 5.5", "Kraken 2", "cami3_eval.json", None),
+        (
+            "cami3_ensemble_vamb_pure5_p234",
+            "Pure 5-Binner LLM Ensemble",
+            "llm_ensemble",
+            "Opus/Sonnet/Haiku",
+            "Kraken 2",
+            "cami3_eval_vs_raw_vamb.json",
+            round(
+                json.loads((c3_root / "cami3_ensemble_vamb_pure5/run_summary.json").read_text())["budget"]["spent_usd"]
+                + json.loads((c3_root / "cami3_ensemble_vamb_pure5_p234/run_summary.json").read_text())["budget"]["spent_usd"],
+                2,
+            ),
+        ),
+    ]
+    for rkey, label, mode, model, tax, eval_fname, custom_cost in c3_llm_specs:
+        rdir = c3_root / rkey
+        ev_full = json.loads((rdir / eval_fname).read_text())
+        a = ev_full["after"]
+        rs = json.loads((rdir / "run_summary.json").read_text())
+        spend = custom_cost if custom_cost is not None else round(rs["budget"]["spent_usd"], 2)
+        c3_rows.append({
+            "run": rkey,
+            "label": label,
+            "mode": mode,
+            "model": model,
+            "taxonomy": tax,
+            "spend_usd": f"{spend:.2f}",
+            "bins": a["n_bins"],
+            "hq": a["unique_genomes_hq"],
+            "q70": a["unique_genomes_q70"],
+            "mq": a["unique_genomes_mq"],
+            "purity": f"{a['bp_weighted_purity']:.6f}",
+            "comp": f"{a['bp_weighted_completeness']:.6f}",
+            "f1": f"{a['bp_f1']:.6f}",
+            "med_x": f"{a['median_contamination']:.6f}",
+            "contam_gt5": a["n_contam_gt5"],
+            "split": a["n_split_genomes"],
+            "correct_bp": f"{a['correct_bp_frac']:.6f}",
+            "gained_hq": len(ev_full["gained_hq"]),
+            "lost_hq": len(ev_full["lost_hq"]),
+            "improved_q5": ev_full["n_improved_q5"],
+            "regressed_q5": ev_full["n_regressed_q5"],
+        })
+    write_csv(DATA_DIR / "cami3.csv", list(c3_rows[0].keys()), c3_rows)
+
+    # 6. Generate clean 1200x800 social/index thumbnail using Cryomics Lab palette
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
