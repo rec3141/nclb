@@ -35,7 +35,14 @@ CAMI2_BINNERS = {
 
 
 def main():
-    p = argparse.ArgumentParser(description="NCLB v2: LLM-only MAG refinement harness")
+    p = argparse.ArgumentParser(description="NCLB v3: LLM-only MAG refinement harness")
+    # Input source: either generic metagenome files (--fasta) OR CAMI II cache (--cami2-cache)
+    p.add_argument("--fasta", type=Path, default=None, help="Assembly contigs FASTA (.fa/.fna/.gz) for arbitrary metagenomes")
+    p.add_argument("--depths", type=Path, default=None, help="Contig depth table (JGI/MetaBAT2/CoverM or contig\\tdepth TSV)")
+    p.add_argument("--markers", type=Path, default=None, help="Per-contig marker genes (.json or contig\\tmarker TSV)")
+    p.add_argument("--marker-sets", type=Path, default=None, help="Domain collocated marker sets JSON (CheckM format)")
+    p.add_argument("--taxonomy", type=Path, default=None, help="Per-contig taxonomy TSV (Kraken2 7-rank or GTDB lineage)")
+    p.add_argument("--min-len", type=int, default=1000, help="Minimum contig length (bp) to include in workspace")
     p.add_argument("--cami2-cache", type=Path, default=Path("/data/scratch/nclb_cami2_cache"))
     p.add_argument("--binner", type=str, required=True, help="CAMI2 binner shorthand or path to contig2bin TSV/.binning")
     p.add_argument("--extra-binners", type=str, default="", help="Comma-separated binner names/paths for ensemble mode (empty = single-binner mode)")
@@ -78,12 +85,26 @@ def main():
     if args.target_bins_file and args.target_bins_file.exists():
         target_bins = [l.strip() for l in args.target_bins_file.read_text().splitlines() if l.strip()]
 
-    print(f"[INFO] Loading CAMI II workspace from {args.cami2_cache} (binner={args.binner}, extra={list(extra_paths.keys())})", file=sys.stderr, flush=True)
-    ws = MetagenomeWorkspace.from_cami2_cache(
-        cache_dir=args.cami2_cache,
-        binning_path=binning_path,
-        extra_binner_paths=extra_paths or None,
-    )
+    if args.fasta is not None:
+        print(f"[INFO] Loading metagenome workspace from FASTA {args.fasta} (binner={args.binner}, extra={list(extra_paths.keys())})", file=sys.stderr, flush=True)
+        ws = MetagenomeWorkspace.from_files(
+            fasta_path=args.fasta,
+            binning_path=binning_path,
+            depths_path=args.depths,
+            markers_path=args.markers,
+            marker_sets_path=args.marker_sets,
+            taxonomy_path=args.taxonomy,
+            extra_binner_paths=extra_paths or None,
+            min_len=args.min_len,
+        )
+    else:
+        print(f"[INFO] Loading CAMI II workspace from {args.cami2_cache} (binner={args.binner}, extra={list(extra_paths.keys())})", file=sys.stderr, flush=True)
+        ws = MetagenomeWorkspace.from_cami2_cache(
+            cache_dir=args.cami2_cache,
+            binning_path=binning_path,
+            extra_binner_paths=extra_paths or None,
+            min_len=args.min_len,
+        )
     before_map = ws.to_contig_bin_map()
 
     cfg = RefinementConfig(

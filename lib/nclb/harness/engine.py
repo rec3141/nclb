@@ -427,7 +427,9 @@ class RefinementEngine:
             max_gain = max((t["compl_gain"] for t in tiers.values()), default=0.0)
             max_bp = max((t["bp"] for t in tiers.values()), default=0)
             if max_gain >= 1.5 or max_bp >= 50_000:
-                prio = max_gain * 5.0 + (25.0 if 70.0 <= m.completeness < 92.0 else 0.0) + max_bp / 100_000.0
+                hq_bonus = 80.0 if 70.0 <= m.completeness < 92.0 else 0.0
+                mq_bonus = 40.0 if 35.0 <= m.completeness < 50.0 else 0.0
+                prio = max_gain * 5.0 + hq_bonus + mq_bonus + min(max_bp / 100_000.0, 20.0)
                 candidates.append((prio, bid, m))
 
         candidates.sort(key=lambda x: -x[0])
@@ -549,6 +551,7 @@ class RefinementEngine:
             raw_cands = raw_cands[: self.config.max_bins_p4]
 
         self._log(f"[Phase 4: Unbinned Rescue] {len(raw_cands)} high-quality unbinned ensemble candidates")
+        bins_before_p4 = set(self.ws.bin_to_contigs.keys())
         results = []
         for i, (_, bname, cname, idxs) in enumerate(raw_cands, 1):
             # Re-check unbinned fraction dynamically (earlier rescues may have claimed these contigs!)
@@ -586,6 +589,46 @@ class RefinementEngine:
             )
 
         self._log(f"[Phase 4 DONE] {len(results)} rescue evaluations in {time.time()-t0:.1f}s | spend=${self.budget.spent_usd:.2f}")
+
+        # Phase 4b: Polish any newly rescued bins that have residual contamination or stealth tails
+        newly_rescued = sorted(set(self.ws.bin_to_contigs.keys()) - bins_before_p4)
+        polish_targets = []
+        for bid in newly_rescued:
+            fm = self.ws.bin_metrics(bid)
+            if fm.total_bp >= self.config.min_bin_bp and (
+                fm.contamination >= 4.5 or fm.outlier_tail_frac >= 0.08 or len(fm.flags) > 0
+            ):
+                polish_targets.append((fm.contamination * 2.0 + fm.completeness * 0.3, bid, fm))
+        if polish_targets:
+            polish_targets.sort(key=lambda x: -x[0])
+            self._log(f"[Phase 4b: Rescue Polish] {len(polish_targets)} rescued bins flagged for purification")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(self.config.max_workers, 6)) as ex:
+                futures = {ex.submit(self._run_phase1_bin, bid, m): bid for _, bid, m in polish_targets}
+                for fut in concurrent.futures.as_completed(futures):
+                    bid = futures[fut]
+                    try:
+                        res, commit_info = fut.result()
+                        if commit_info["mutated"]:
+                            self.ws.commit_local_edits(bid, commit_info["final_local_bins"], commit_info["removed_contigs"])
+                        res["phase"] = "phase4b_rescue_polish"
+                        results.append(res)
+                        self.sessions_log.append(res)
+                        self._append_jsonl(res)
+                        b = res["before"]
+                        after_str = ", ".join(
+                            f"{fb}(C={fm['completeness']:.0f}% X={fm['contamination']:.1f}%)"
+                            for fb, fm in res["final_local_bins"].items()
+                        )
+                        self._log(
+                            f"  [P4b] {bid:35s} | before C={b['completeness']:5.1f}% X={b['contamination']:5.1f}% -> "
+                            f"{res['verdict']:14s} [{after_str[:70]}] (${res['cost_usd']:.4f} | total ${self.budget.spent_usd:.2f})"
+                        )
+                    except BudgetExceededError:
+                        self._log(f"  [P4b] Budget cap reached at ${self.budget.spent_usd:.2f}; stopping polish.")
+                        break
+                    except Exception as e:
+                        self._log(f"  [P4b ERROR] {bid}: {type(e).__name__}: {e}")
+
         return results
 
     def run_all(self) -> dict:
