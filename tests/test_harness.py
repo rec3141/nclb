@@ -312,6 +312,53 @@ class TestHarness(unittest.TestCase):
         self.assertEqual(eng._select_model("recruit", m_easy), "claude-haiku-5-5")
         self.assertEqual(eng._select_model("rescue", m_easy), "claude-haiku-5-5")
 
+    def test_scoped_rollback_preserves_intervening_edits(self):
+        """Rolling back one bin's edit must not clobber another bin's committed edit."""
+        ws = _make_synthetic_chimera_workspace()
+        # Worker A recruits 1 unbinned contig into bin_frag
+        unb = sorted(i for i in range(ws.n_contigs) if i not in ws.contig_to_bin)
+        r_a = ws.apply_recruit("bin_frag", {unb[0]}, reason="worker A recruit")
+        # Worker B removes 1 contig from bin_chimera (intervening edit!)
+        b_ctg = next(iter(ws.bin_to_contigs["bin_chimera"]))
+        ws.apply_remove("bin_chimera", {b_ctg}, reason="worker B remove")
+        self.assertNotIn(b_ctg, ws.bin_to_contigs["bin_chimera"])
+        # Worker A rolls back its recruit
+        self.assertTrue(ws.rollback(r_a["snapshot_id"]))
+        # Worker A's contig is unbinned again, while Worker B's removal is STILL preserved!
+        self.assertNotIn(unb[0], ws.contig_to_bin)
+        self.assertNotIn(b_ctg, ws.bin_to_contigs["bin_chimera"])
+
+    def test_phase4b_rescue_polish_execution_path(self):
+        """Exercise Phase 4b post-rescue purification via a deterministic dummy runner."""
+        from nclb.harness.engine import RefinementConfig, RefinementEngine
+
+        ws = _make_synthetic_chimera_workspace(with_extra_binners=True)
+        # Put a slightly contaminated unbinned genome in alt_binner by releasing bin_chimera
+        ws.apply_remove("bin_chimera", set(ws.bin_to_contigs["bin_chimera"]), reason="unbin for rescue test")
+        # Merge alt_A and alt_B into one alt_binner candidate with >4.5% contamination (actually duplicate markers)
+        for idx in range(15):
+            ws.binner_votes["alt_binner"][idx] = "alt_mixed"
+        ws.binner_votes["alt_binner"][15] = "alt_mixed"  # extra marker -> contamination > 4.5%
+
+        cfg = RefinementConfig(min_bin_bp=100_000, run_phase1=False, run_phase2=False, run_phase3=False, run_phase4_rescue=True, verbose=False)
+        eng = RefinementEngine(ws, cfg)
+
+        # Monkeypatch runner.run_session to adopt in P4 and decontaminate in P4b
+        class DummyRunner:
+            def run_session(self, model, system_prompt, user_prompt, toolkit, max_turns=6):
+                if toolkit.phase == "rescue":
+                    cname = next(iter(toolkit.named_groups.keys()))
+                    toolkit.create_bin("rescued_mixed", cname, reason="adopt for polish test")
+                    return {"verdict": "rescued", "summary": "adopted", "turns": 1, "tool_calls": 1, "cost_usd": 0.0}
+                # Phase 4b polish
+                return {"verdict": "clean_keep", "summary": "polished", "turns": 1, "tool_calls": 1, "cost_usd": 0.0}
+
+        eng.runner = DummyRunner()
+        p4_res = eng.run_phase4_rescue()
+        phases = [r["phase"] for r in p4_res]
+        self.assertIn("phase4_rescue", phases)
+        self.assertIn("phase4b_rescue_polish", phases)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -64,6 +64,8 @@ def main():
     p.add_argument("--all-bins-p1", action="store_true", help="Inspect ALL bins >= min-bin-bp in P1, not just flagged ones")
     p.add_argument("--target-bins-file", type=Path, default=None, help="Optional file with one bin_id per line (for dev subset)")
     p.add_argument("--eval-cami2", action="store_true", help="Run AMBER-exact CAMI II Marine ground-truth evaluation after refinement")
+    p.add_argument("--eval-cami3", action="store_true", help="Run AMBER-exact CAMI III Human Gut Toy ground-truth evaluation after refinement")
+    p.add_argument("--cami3-truth", type=Path, default=Path("/data/scratch/nclb_cami3_short/truth/gsa_pooled_mapping.tsv.gz"))
     args = p.parse_args()
 
     binning_path = CAMI2_BINNERS.get(args.binner, Path(args.binner))
@@ -139,6 +141,23 @@ def main():
         eb = gt.evaluate_mapping(before_map, args.binner, min_bp=200000)
         ea = gt.evaluate_mapping(after_map, f"{args.binner}+nclb", min_bp=200000)
         print("\n=== CAMI II MARINE GROUND-TRUTH EVALUATION (>=200kb) ===", flush=True)
+        print(eb.format_row(), flush=True)
+        print(ea.format_row(), flush=True)
+        print("Delta:", json.dumps(cmp_full["delta"]), flush=True)
+        print(f"Gained HQ: {len(cmp_full['gained_hq'])} | Lost HQ: {len(cmp_full['lost_hq'])} | "
+              f"Improved Q5: {cmp_full['n_improved_q5']} | Regressed Q5: {cmp_full['n_regressed_q5']}", flush=True)
+
+
+    if args.eval_cami3:
+        from nclb.benchmark.cami3 import CAMI3GroundTruth
+        gt = CAMI3GroundTruth(args.cami3_truth)
+        after_map = ws.to_contig_bin_map()
+        b_label = Path(args.binner).stem
+        cmp_full = gt.compare_before_after(before_map, after_map, label_before=b_label, label_after=f"{b_label}+nclb")
+        (args.outdir / "cami3_eval.json").write_text(json.dumps(cmp_full, indent=2))
+        eb = gt.evaluate_mapping(before_map, b_label, min_bp=200000)
+        ea = gt.evaluate_mapping(after_map, f"{b_label}+nclb", min_bp=200000)
+        print("\n=== CAMI III HUMAN GUT GROUND-TRUTH EVALUATION (>=200kb) ===", flush=True)
         print(eb.format_row(), flush=True)
         print(ea.format_row(), flush=True)
         print("Delta:", json.dumps(cmp_full["delta"]), flush=True)

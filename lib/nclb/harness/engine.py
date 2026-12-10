@@ -138,6 +138,35 @@ class RefinementEngine:
     # Phase 1: Parallel Purify & Split
     # ------------------------------------------------------------------
 
+    def _run_phase1_bin(self, bid: str, m: BinMetrics) -> tuple[BinScopedWorkspace, dict]:
+        """Run isolated Phase 1 purification/splitting on a single bin."""
+        scoped = BinScopedWorkspace(self.ws, bid)
+        toolkit = HarnessToolkit(scoped, phase="purify_split")
+        model = self._select_model("purify_split", m)
+        init_card = toolkit.inspect_bin(bid)
+        prompt = build_purify_split_prompt(
+            bid, init_card, has_extra_binners=bool(self.ws.binner_votes)
+        )
+        res = self.runner.run_session(
+            model=model,
+            system_prompt=PURIFY_SPLIT_SYSTEM,
+            user_prompt=prompt,
+            toolkit=toolkit,
+            max_turns=self.config.max_turns_p1,
+        )
+        res["phase"] = "phase1_purify_split"
+        res["bin_id"] = bid
+        res["before"] = m.to_compact_dict()
+        res["final_local_bins"] = {
+            fb: scoped.bin_metrics(fb).to_compact_dict()
+            for fb in scoped.bin_to_contigs
+        }
+        res["ops"] = [
+            {k: v for k, v in op.items() if k not in ("before", "after")}
+            for op in scoped.audit_log
+        ]
+        return scoped, res
+
     def run_phase1(self) -> list[dict]:
         t0 = time.time()
         all_bins = (
@@ -178,32 +207,7 @@ class RefinementEngine:
 
         def _worker(item: tuple[float, str, BinMetrics]) -> tuple[BinScopedWorkspace, dict]:
             _, bid, m = item
-            scoped = BinScopedWorkspace(self.ws, bid)
-            toolkit = HarnessToolkit(scoped, phase="purify_split")
-            model = self._select_model("purify_split", m)
-            init_card = toolkit.inspect_bin(bid)
-            prompt = build_purify_split_prompt(
-                bid, init_card, has_extra_binners=bool(self.ws.binner_votes)
-            )
-            res = self.runner.run_session(
-                model=model,
-                system_prompt=PURIFY_SPLIT_SYSTEM,
-                user_prompt=prompt,
-                toolkit=toolkit,
-                max_turns=self.config.max_turns_p1,
-            )
-            res["phase"] = "phase1_purify_split"
-            res["bin_id"] = bid
-            res["before"] = m.to_compact_dict()
-            res["final_local_bins"] = {
-                fb: scoped.bin_metrics(fb).to_compact_dict()
-                for fb in scoped.bin_to_contigs
-            }
-            res["ops"] = [
-                {k: v for k, v in op.items() if k not in ("before", "after")}
-                for op in scoped.audit_log
-            ]
-            return scoped, res
+            return self._run_phase1_bin(bid, m)
 
         results = []
         round_candidates = candidates
@@ -607,9 +611,8 @@ class RefinementEngine:
                 for fut in concurrent.futures.as_completed(futures):
                     bid = futures[fut]
                     try:
-                        res, commit_info = fut.result()
-                        if commit_info["mutated"]:
-                            self.ws.commit_local_edits(bid, commit_info["final_local_bins"], commit_info["removed_contigs"])
+                        scoped, res = fut.result()
+                        scoped.commit_to_parent()
                         res["phase"] = "phase4b_rescue_polish"
                         results.append(res)
                         self.sessions_log.append(res)

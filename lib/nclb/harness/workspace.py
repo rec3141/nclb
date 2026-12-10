@@ -215,7 +215,9 @@ class MetagenomeWorkspace:
         }
 
         # Snapshot & audit state
-        self._snapshots: dict[str, tuple[dict[str, set[int]], dict[int, str]]] = {}
+        # Full snapshots: ("full", bin_to_contigs, contig_to_bin)
+        # Scoped snapshots (safe under concurrent Phase 2/3 workers): ("scoped", {contig_idx: old_bin_or_None})
+        self._snapshots: dict[str, tuple] = {}
         self._snap_counter = 0
         self.audit_log: list[dict] = []
 
@@ -421,7 +423,7 @@ class MetagenomeWorkspace:
         lengths = npz["lengths"]
         gc = npz["gc"]
         tnf = npz["tnf"]
-        pooled_depth = npz["pooled_depth"]
+        depths = npz["depths"] if "depths" in npz else npz["pooled_depth"]
 
         if min_len > 1000:
             mask = lengths >= min_len
@@ -429,7 +431,7 @@ class MetagenomeWorkspace:
             lengths = lengths[mask]
             gc = gc[mask]
             tnf = tnf[mask]
-            pooled_depth = pooled_depth[mask]
+            depths = depths[mask]
 
         n = len(names)
         name_to_idx = {str(nm): i for i, nm in enumerate(names)}
@@ -476,7 +478,7 @@ class MetagenomeWorkspace:
             lengths=lengths,
             gc=gc,
             tnf=tnf,
-            depths=pooled_depth,
+            depths=depths,
             markers=markers,
             marker_sets=marker_sets,
             taxonomy=taxonomy,
@@ -812,17 +814,39 @@ class MetagenomeWorkspace:
         self._snap_counter += 1
         snap_id = f"snap_{self._snap_counter:04d}"
         self._snapshots[snap_id] = (
+            "full",
             {k: set(v) for k, v in self.bin_to_contigs.items()},
             dict(self.contig_to_bin),
         )
         return snap_id
 
+    def take_scoped_snapshot(self, contig_indices: set[int], label: str = "") -> str:
+        """Record previous assignments only for touched contigs (safe under parallel workers)."""
+        self._snap_counter += 1
+        snap_id = f"snap_{self._snap_counter:04d}"
+        prev_map = {int(idx): self.contig_to_bin.get(int(idx)) for idx in contig_indices}
+        self._snapshots[snap_id] = ("scoped", prev_map)
+        return snap_id
+
     def rollback(self, snap_id: str) -> bool:
         if snap_id not in self._snapshots:
             return False
-        b2c, c2b = self._snapshots[snap_id]
-        self.bin_to_contigs = defaultdict(set, {k: set(v) for k, v in b2c.items()})
-        self.contig_to_bin = dict(c2b)
+        entry = self._snapshots[snap_id]
+        if entry[0] == "scoped":
+            prev_map: dict[int, Optional[str]] = entry[1]
+            for idx, old_bin in prev_map.items():
+                cur_bin = self.contig_to_bin.pop(idx, None)
+                if cur_bin is not None and cur_bin in self.bin_to_contigs:
+                    self.bin_to_contigs[cur_bin].discard(idx)
+                    if not self.bin_to_contigs[cur_bin]:
+                        del self.bin_to_contigs[cur_bin]
+                if old_bin is not None:
+                    self.bin_to_contigs[old_bin].add(idx)
+                    self.contig_to_bin[idx] = old_bin
+        else:
+            _, b2c, c2b = entry
+            self.bin_to_contigs = defaultdict(set, {k: set(v) for k, v in b2c.items()})
+            self.contig_to_bin = dict(c2b)
         self._knn_valid = False
         self.audit_log.append({"ts": time.time(), "op": "rollback", "snap_id": snap_id})
         return True
@@ -834,7 +858,7 @@ class MetagenomeWorkspace:
         to_rem = cur & contig_indices
         if not to_rem:
             return {"removed": 0}
-        snap = self.take_snapshot(f"before_remove_{bin_id}")
+        snap = self.take_scoped_snapshot(to_rem, f"before_remove_{bin_id}")
         before = self.compute_metrics(cur).to_compact_dict()
         for idx in to_rem:
             cur.discard(idx)
@@ -862,7 +886,7 @@ class MetagenomeWorkspace:
         if bin_id not in self.bin_to_contigs:
             raise ValueError(f"Unknown bin: {bin_id}")
         cur = self.bin_to_contigs[bin_id]
-        snap = self.take_snapshot(f"before_split_{bin_id}")
+        snap = self.take_scoped_snapshot(cur, f"before_split_{bin_id}")
         before = self.compute_metrics(cur).to_compact_dict()
 
         # Ensure disjoint groups restricted to cur
@@ -919,7 +943,10 @@ class MetagenomeWorkspace:
         if len(unique_ids) < 2:
             raise ValueError(f"Need at least 2 valid bins to merge, got {unique_ids}")
 
-        snap = self.take_snapshot(f"before_merge_{unique_ids[0]}")
+        touched = set()
+        for b in unique_ids:
+            touched |= self.bin_to_contigs[b]
+        snap = self.take_scoped_snapshot(touched, f"before_merge_{unique_ids[0]}")
         before_bins = {b: self.compute_metrics(self.bin_to_contigs[b]).to_compact_dict() for b in unique_ids}
 
         # Keep the largest bin's ID as target
@@ -947,7 +974,7 @@ class MetagenomeWorkspace:
         eligible = {idx for idx in contig_indices if idx not in self.contig_to_bin}
         if not eligible:
             return {"recruited": 0}
-        snap = self.take_snapshot(f"before_recruit_{bin_id}")
+        snap = self.take_scoped_snapshot(eligible, f"before_recruit_{bin_id}")
         before = self.compute_metrics(self.bin_to_contigs[bin_id]).to_compact_dict()
         for idx in eligible:
             self.bin_to_contigs[bin_id].add(idx)
@@ -972,7 +999,7 @@ class MetagenomeWorkspace:
         eligible = {idx for idx in contig_indices if (not only_unbinned or idx not in self.contig_to_bin)}
         if not eligible:
             return {"created": False, "n_contigs": 0}
-        snap = self.take_snapshot(f"before_create_{new_bin_id}")
+        snap = self.take_scoped_snapshot(eligible, f"before_create_{new_bin_id}")
         bid = new_bin_id
         while bid in self.bin_to_contigs:
             bid += "_n"
@@ -998,7 +1025,7 @@ class MetagenomeWorkspace:
         eligible = self.bin_to_contigs[from_bin] & contig_indices
         if not eligible:
             return {"moved": 0}
-        snap = self.take_snapshot(f"before_move_{from_bin}_{to_bin}")
+        snap = self.take_scoped_snapshot(eligible, f"before_move_{from_bin}_{to_bin}")
         before_from = self.compute_metrics(self.bin_to_contigs[from_bin]).to_compact_dict()
         before_to = self.compute_metrics(self.bin_to_contigs[to_bin]).to_compact_dict()
         for idx in eligible:
