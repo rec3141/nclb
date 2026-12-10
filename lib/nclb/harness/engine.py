@@ -293,13 +293,14 @@ class RefinementEngine:
             plausible = [
                 c for c in mc.get("candidates", [])
                 if c["merged_contam"] <= 6.0
+                and c["depth_log2_diff"] <= 1.0
                 and (
                     (
-                        c["tnf_cos"] >= 0.965
-                        and c["gc_diff"] <= 0.035
+                        c["tnf_cos"] >= 0.970
+                        and c["gc_diff"] <= 0.030
                         and (
                             c["compl_gain_vs_best"] >= 2.0
-                            or (c["tnf_cos"] >= 0.985 and c["gc_diff"] <= 0.02 and c["depth_log2_diff"] <= 0.5 and c["bp_b"] >= 150_000 and c["shared_markers"] == 0)
+                            or (c["tnf_cos"] >= 0.985 and c["gc_diff"] <= 0.02 and c["depth_log2_diff"] <= 0.45 and c["bp_b"] >= 150_000 and c["shared_markers"] == 0)
                         )
                     )
                     or (
@@ -318,23 +319,39 @@ class RefinementEngine:
         if self.config.max_bins_p2 is not None:
             candidates = candidates[: self.config.max_bins_p2]
 
-        self._log(f"[Phase 2: Merge] {len(candidates)} incomplete bins have plausible merge partners")
+        p2_workers = min(self.config.max_workers, 6)
+        self._log(f"[Phase 2: Merge] {len(candidates)} incomplete bins have plausible merge partners (workers={p2_workers})")
 
-        results = []
-        for i, (_, bid, _) in enumerate(candidates, 1):
-            # Bin may have already been merged into a partner earlier in Phase 2
-            if bid not in self.ws.bin_to_contigs:
-                continue
-            try:
-                self.budget.check_budget()
-            except BudgetExceededError:
-                self._log(f"  [P2] Budget cap reached at ${self.budget.spent_usd:.2f}; stopping Phase 2.")
-                break
+        ws_lock = threading.Lock()
 
-            m = self.ws.bin_metrics(bid)
-            if m.completeness >= self.config.phase2_max_compl:
-                continue
-            toolkit = HarnessToolkit(self.ws, phase="merge")
+        class _LockedP2Toolkit:
+            def __init__(self, inner: HarnessToolkit):
+                self._inner = inner
+
+            def __getattr__(self, name: str):
+                return getattr(self._inner, name)
+
+            @property
+            def finished(self) -> bool:
+                return self._inner.finished
+
+            @property
+            def finish_payload(self):
+                return self._inner.finish_payload
+
+            def dispatch(self, name: str, args: dict) -> dict:
+                with ws_lock:
+                    return self._inner.dispatch(name, args)
+
+        def _p2_worker(item: tuple[float, str, BinMetrics]) -> Optional[dict]:
+            _, bid, _ = item
+            with ws_lock:
+                if bid not in self.ws.bin_to_contigs:
+                    return None
+                m = self.ws.bin_metrics(bid)
+                if m.completeness >= self.config.phase2_max_compl:
+                    return None
+                toolkit = _LockedP2Toolkit(HarnessToolkit(self.ws, phase="merge"))
             model = self._select_model("merge", m)
             prompt = build_merge_prompt(bid, m.to_compact_dict())
             res = self.runner.run_session(
@@ -344,17 +361,37 @@ class RefinementEngine:
                 toolkit=toolkit,
                 max_turns=self.config.max_turns_p2,
             )
+            with ws_lock:
+                after_m = self.ws.bin_metrics(bid).to_compact_dict() if bid in self.ws.bin_to_contigs else None
             res["phase"] = "phase2_merge"
             res["bin_id"] = bid
             res["before"] = m.to_compact_dict()
-            res["after"] = self.ws.bin_metrics(bid).to_compact_dict() if bid in self.ws.bin_to_contigs else None
-            results.append(res)
-            self.sessions_log.append(res)
-            self._append_jsonl(res)
-            self._log(
-                f"  [P2 {i:3d}/{len(candidates)}] {bid:35s} -> {res['verdict']:14s} "
-                f"({res['turns']}t/{res['tool_calls']}tc ${res['cost_usd']:.4f} | total ${self.budget.spent_usd:.2f})"
-            )
+            res["after"] = after_m
+            return res
+
+        results = []
+        done = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=p2_workers) as ex:
+            futures = {ex.submit(_p2_worker, item): item[1] for item in candidates}
+            for fut in concurrent.futures.as_completed(futures):
+                bid = futures[fut]
+                done += 1
+                try:
+                    res = fut.result()
+                    if res is None:
+                        continue
+                    results.append(res)
+                    self.sessions_log.append(res)
+                    self._append_jsonl(res)
+                    self._log(
+                        f"  [P2 {done:3d}/{len(candidates)}] {bid:35s} -> {res['verdict']:14s} "
+                        f"({res['turns']}t/{res['tool_calls']}tc ${res['cost_usd']:.4f} | total ${self.budget.spent_usd:.2f})"
+                    )
+                except BudgetExceededError:
+                    self._log(f"  [P2] Budget cap reached at ${self.budget.spent_usd:.2f}; stopping Phase 2.")
+                    break
+                except Exception as e:
+                    self._log(f"  [P2 ERROR] {bid}: {type(e).__name__}: {e}")
 
         self._log(f"[Phase 2 DONE] {len(results)} merge checks in {time.time()-t0:.1f}s | spend=${self.budget.spent_usd:.2f}")
         return results
