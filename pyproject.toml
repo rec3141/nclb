@@ -4,8 +4,8 @@ build-backend = "setuptools.backends._legacy:_Backend"
 
 [project]
 name = "nclb"
-version = "0.1.0"
-description = "No Contig Left Behind — animist MAG bin refinement"
+version = "0.2.0"
+description = "No Contig Left Behind — LLM-only MAG binning refinement harness"
 requires-python = ">=3.10"
 license = {text = "MIT"}
 dependencies = [
@@ -16,6 +16,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+markers = [
+    "pyrodigal>=3.0",
+    "pyhmmer>=0.10",
+]
+plots = [
+    "matplotlib>=3.8",
+]
 elders = [
     "biopython>=1.81",
 ]

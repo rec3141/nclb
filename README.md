@@ -1,258 +1,207 @@
 # No Contig Left Behind (NCLB)
 
-Animist MAG bin refinement for metagenome-assembled genomes.
+**LLM-only metagenome-assembled genome (MAG) refinement harness.**
 
-Current binning pipelines treat contigs as passive objects to be clustered and discarded. 86.8% of our contigs were left unbinned — not because they're junk, but because no algorithm advocated for them. NCLB inverts the paradigm: each contig is an agent with identity, memory, and voice. Contigs form communities through bottom-up resonance, mediated by an LLM that investigates each contig's composition, coverage, ancestry, and graph connections before making placement decisions.
+NCLB pairs frontier and fast tool-calling LLMs (Claude 5.5 Opus, Sonnet, Haiku) with a fast, leak-free NumPy/scikit-learn metagenomics workbench so the **LLM itself** inspects every flagged bin, diagnoses chimeras and stealth contamination, splits multi-genome mixtures, merges over-split fragments and secondary chromosomes/chromids, recruits missing unbinned contigs, and rescues unbinned genomes—with dry-run previews and transactional rollback on every edit.
 
-## How It Works
+![CAMI II Marine Benchmark Summary](docs/cami2_benchmark_summary.png)
 
-NCLB operates in three gatherings on the output of a standard MAG pipeline (Flye assembly, five binners, DAS Tool consensus):
+## Headline Results — CAMI II Marine (AMBER-Exact, ≥200 kb, Zero Data Leakage)
 
-### Gathering 1: Self-Knowledge (`nclb_gather.py`)
+Evaluated across **all 350,238 contigs (2.08 Gbp, ≥1 kb)** of the CAMI II Marine short-read pooled gold-standard assembly using strictly observable features (136-dim canonical TNF, GC%, pooled read depth, calibrated CheckM domain-level collocated markers via `pyrodigal` + `pyhmmer`, and Kraken2 taxonomy). Ground-truth genome labels are never exposed to the harness.
 
-Pure Python, no LLM. Builds an identity card for every contig from pipeline outputs:
+| Mode / Binner | Model | Raw HQ → +NCLB HQ | Δ HQ | Raw MQ → +NCLB MQ | Δ MQ | F1 Before → After | Purity After | Gained / Lost HQ | API Spend |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **LLM Ensemble (CONCOCT + 6)** | Tiered + Opus | 79 → **338** | **+259 (+328%)** | 137 → **467** | **+330** | 0.670 → **0.876** | 91.0% | +261 / -2 | $24.55 |
+| **CONCOCT** *(single-binner)* | Sonnet 5.5 | 79 → **330** | **+251 (+318%)** | 137 → **462** | **+325** | 0.670 → **0.878** | 90.0% | +252 / -1 | $22.63 |
+| **CONCOCT** *(single-binner)* | Haiku 5.5 | 79 → **308** | **+229 (+290%)** | 137 → **438** | **+301** | 0.670 → **0.861** | 87.7% | +231 / -2 | **$2.27** |
+| **UltraBinner** *(single-binner)* | Sonnet 5.5 | 261 → **315** | **+54 (+21%)** | 389 → **455** | **+66** | 0.872 → **0.891** | 92.7% | +55 / -1 | $25.05 |
+| **VAMB** *(single-binner)* | Opus 5.5 | 260 → **314** | **+54 (+21%)** | 353 → **432** | **+79** | 0.883 → **0.929** | **97.9%** | +59 / -5 | $24.11 |
+| **MetaBinner** *(single-binner)* | Haiku 5.5 | 239 → **312** | **+73 (+31%)** | 353 → **450** | **+97** | 0.802 → **0.838** | 88.0% | +77 / -4 | **$3.00** |
+| **VAMB** *(single-binner)* | Sonnet 5.5 | 260 → **305** | **+45 (+17%)** | 353 → **415** | **+62** | 0.883 → **0.928** | 97.8% | +50 / -5 | $16.35 |
+| **VAMB** *(single-binner)* | Haiku 5.5 | 260 → **300** | **+40 (+15%)** | 353 → **409** | **+56** | 0.883 → **0.916** | 95.5% | +43 / -3 | **$1.23** |
+| **MaxBin2** *(single-binner)* | Sonnet 5.5 | 176 → **236** | **+60 (+34%)** | 267 → **359** | **+92** | 0.818 → **0.850** | 88.9% | **+60 / -0** | $23.31 |
+| **Binny** *(single-binner)* | Haiku 5.5 | 215 → **228** | **+13 (+6%)** | 341 → **356** | **+15** | 0.938 → **0.942** | **98.2%** | +14 / -1 | **$0.63** |
+| **MetaBAT2** *(single-binner)* | Sonnet 5.5 | 130 → **206** | **+76 (+58%)** | 162 → **257** | **+95** | 0.849 → **0.927** | 96.6% | +77 / -1 | $11.40 |
+| *8-Binner Theoretical Oracle Union* | *—* | *338 HQ* | *—* | *474 MQ* | *—* | *—* | *—* | *—* | *—* |
 
-- **Composition** — 136-dimensional tetranucleotide frequency signature
-- **Energy** — coverage depth across samples
-- **Ancestry** — taxonomic classification (Kaiju, when available)
-- **Connections** — assembly graph neighbors from the Flye GFA
-- **Gifts** — named genes from Prokka/Bakta annotation (e.g. dnaA, ftsZ) + coding density
-- **Marker genes** — single-copy core genes from DAS Tool SCG analysis (51 bacterial, 19 archaeal)
-- **Testimony** — what each of 5 binners (SemiBin2, MetaBAT2, MaxBin2, LorBin, COMEBin) said
-- **MGE status** — viral, plasmid, or provirus annotations from geNomad + CheckV
+- **Matches the 8-binner theoretical oracle union (338 HQ MAGs)** via LLM-only multi-binner synthesis, starting from CONCOCT (79 HQ).
+- **Sub-cent genome recovery with Haiku 5.5**: lifts CONCOCT from 79 → 308 HQ for **$2.27 total ($0.0099 per new HQ MAG)** and VAMB from 260 → 300 HQ for **$1.23 total ($0.031 per new HQ MAG)**.
+- **Strictly monotonic frontier scaling**: on full VAMB, HQ MAGs scale `260 (raw) → 300 (Haiku) → 305 (Sonnet) → 314 (Opus)` and MQ scales `353 → 409 → 415 → 432`.
+- **Strong gains on novel taxa**: on single-binner CONCOCT, novel (non-`known_strain`) HQ MAGs jump **3.35×** (`17 → 57`), including `new_strain` (`11 → 32`), `new_species` (`3 → 18`), `new_genus` (`0 → 1`), `new_family` (`2 → 3`), and `new_order` (`1 → 3`).
 
-Also computes community profiles (harmony, coherence, completeness), a KNN resonance map, and per-contig valence scores.
+See [BENCHMARK_CAMI2.md](BENCHMARK_CAMI2.md) for the complete scientific benchmark report, ablations, error analysis, and cost/caching telemetry.
 
-**Output:** `gathering.json` (~1 MB for 28k contigs)
+---
 
-### Gathering 2: The Conversations (`nclb_converse.py`)
+## Architecture
 
-LLM-mediated tool-use conversations in three rounds:
-
-**Round 1 — Community Health Check.** Each existing community examines its uneasy members (negative valence). The LLM calls tools like `who_am_i()`, `how_do_i_resonate_with()`, and `what_is_this_community()` to investigate whether members truly belong or should be released. Biological context matters: proviruses with divergent composition are expected, not contamination.
-
-**Round 2 — The Unhoused Speak.** Unhoused contigs with voice (recognized by 2+ binners) are investigated in batches. The LLM calls `find_graph_connections()` and `how_do_i_resonate_with()` to build evidence for placement. Contigs join communities where they resonate; others wait or wander.
-
-**Round 3 — The Voiceless.** Truly voiceless contigs (no binner recognition, no graph links) are clustered by HDBSCAN on composition + coverage. Emergent clusters above 100 kb are evaluated as candidate new communities.
-
-The LLM discovers data through tool calls rather than receiving pre-digested prompts. This produces deeper biological reasoning — a typical community investigation involves 40-100 tool calls examining coverage profiles, graph topology, and oracle consensus.
-
-**Output:** `proposals.json` (releases, joins, new communities)
-
-### Gathering 3: Integration (`nclb_integrate.py`)
-
-Applies proposals from Gathering 2:
-
-1. Release uneasy members from communities
-2. Welcome resonant contigs into communities
-3. Found new communities from voiceless clusters
-4. Resolve conflicts deterministically (highest valence wins)
-5. Recompute all harmony metrics
-6. Extract community FASTAs and generate the Chronicle
-
-**Output:** Refined community FASTAs, membership tables, quality report, and `chronicle.md` — a narrative account of every placement decision with evidence.
-
-## The Valence Function
-
-Valence measures how well a contig belongs in a community, as a continuous score in [-1, +1]:
+Every bin edit (`remove_contigs`, `split_bin`, `merge_bins`, `recruit_contigs`, `create_bin`, `rollback`) is invoked exclusively by the LLM via native Anthropic tool calls with 3-point prompt caching (>99.9% cache-read vs uncached input ratio).
 
 ```
-valence = 0.30 * harmony      (TNF cosine similarity to community centroid)
-        + 0.25 * rhythm        (coverage Pearson correlation)
-        + 0.15 * kinship       (fraction of graph neighbors in community)
-        + 0.15 * recognition   (binner consensus agreement)
-        + 0.15 * contribution  (SCG marker genes filling community gaps)
+                     ┌─────────────────────────────────────────┐
+  Metagenome Inputs  │        MetagenomeWorkspace              │
+  • Contigs FASTA    │  • L2-norm & CLR 136-dim TNF, GC%       │
+  • Depth table      │  • Single/multi-sample log2 depth       │
+  • CheckM markers   │  • Calibrated CheckM collocated scoring │
+  • Taxonomy TSV     │  • 7-rank taxonomy + stealth tail score │
+  • Initial bins     │  • Transactional snapshots & rollback   │
+  • [Extra binners]  └────────────────────┬────────────────────┘
+                                          │
+      ┌───────────────────────────────────┼───────────────────────────────────┐
+      ▼                                   ▼                                   ▼
+ Phase 1: Purify & Split          Phase 2: Global Merge             Phase 3: Recruitment
+ (Parallel BinScopedWorkspace,    (Synchronized workers;            (Synchronized workers;
+  recursive --p1-rounds)           chromid/megaplasmid surfacing)    near-HQ priority queue)
+      │                                                                       │
+      └──────────────────────────────► Phase 4: Unbinned Rescue + Phase 4b Polish
+                                       (Ensemble mode: strain-aware adoption + purification)
 ```
 
-The contribution component uses DAS Tool single-copy gene assignments: if a contig carries SCGs that the community is missing, it scores higher for that community. Community `missing_markers` is computed as the set difference between the 51 bacterial SCGs and the union of all member SCGs.
+### Workbench Tools (`lib/nclb/harness/tools.py`)
 
-There is no cliff edge at 90% completeness or 5% contamination. A community at 89% completeness with perfect harmony is valued. The system optimizes for collective wellbeing, not MIMAG checkboxes. (MIMAG tiers are still reported for comparability.)
+| Phase | Tools Exposed to the LLM |
+|---|---|
+| **Phase 1 (Purify/Split)** | `inspect_bin`, `analyze_bin_structure` (GMM with 1-vs-k BIC gain & KMeans up to k=10), `inspect_taxonomy_groups`, `inspect_duplicated_markers`, `find_outlier_contigs` (with unweighted `outliers:stealth_tail`), `select_contigs`, `refine_partition_by_centroid`, `inspect_binner_agreement` *(ensemble only)*, `preview_remove`, `preview_split`, `remove_contigs`, `split_bin`, `rollback`, `finish` |
+| **Phase 2 (Merge)** | `find_merge_candidates` (with marine chromid/megaplasmid detection), `preview_merge`, `merge_bins`, `rollback`, `finish` |
+| **Phase 3 (Recruit)** | `find_recruitment_candidates` (`recruit:missing_markers`, `recruit:strict`, `recruit:tax_confirmed`, `recruit:binner_supported`), `preview_recruit`, `recruit_contigs`, `rollback`, `finish` |
+| **Phase 4 (Rescue)** | `check_candidate_overlap`, `create_bin`, `finish` *(followed by automatic Phase 4b purification on rescued bins with residual contamination)* |
 
-## Contig Tool-Use API
-
-During Gathering 2, the LLM acts as the voice for contigs, calling tools to gather evidence:
-
-| Tool | Purpose |
-|------|---------|
-| `who_am_i(contig)` | Full identity card (composition, coverage, GC, MGE status, gifts, marker genes) |
-| `who_are_my_neighbors(contig)` | Assembly graph neighbors with community status |
-| `what_did_the_oracles_say(contig)` | All 5 binner assignments |
-| `how_do_i_resonate_with(contig, community)` | Valence breakdown with raw coverage profiles |
-| `what_is_this_community(community)` | Full community profile (members, harmony, completeness) |
-| `what_gifts_are_missing(community)` | SCG marker genes the community still needs for completeness |
-| `what_would_change_if_i_joined(contig, community)` | Impact prediction (size, GC shift, contributed SCG markers) |
-| `who_resonates_with_me(contig, k)` | K nearest contigs by TNF similarity |
-| `find_graph_connections(contig)` | Which communities is this contig graph-connected to |
-
-Tools are fast Python functions backed by pre-computed indices. The token cost is in the LLM reasoning between tool calls. With a local LLM (LM Studio), tool calls are free.
+---
 
 ## Installation
 
-Requires Python 3.10+ and the dependencies listed in `pyproject.toml`.
+Requires Python 3.10+ and an `ANTHROPIC_API_KEY` (read from environment or `.env`).
 
 ```bash
-cd /data/danav2/nclb
+git clone https://github.com/rec3141/nclb.git
+cd nclb
 pip install -e .
 
-# Or without install — scripts add lib/ to sys.path automatically
-pip install numpy scipy scikit-learn openai
+# Optional: marker computation (pyrodigal + pyhmmer) & benchmark plotting
+pip install -e ".[markers,plots]"
+
+# Set API key (never commit .env!)
+echo "ANTHROPIC_API_KEY=<your-anthropic-api-key>" > .env && chmod 600 .env
 ```
 
-For Elder investigations (Phase 3, not yet wired):
-```bash
-pip install biopython
-# Plus: BLAST+, MAFFT, FastTree, minimap2, samtools, Flye on PATH
-```
+---
 
 ## Usage
 
-NCLB reads from a completed Nextflow MAG pipeline results directory.
+### 1. Any Metagenome Assembly (Universal Mode)
 
 ```bash
-# Gathering 1: Build identity cards (pure Python, ~30s)
-python bin/nclb_gather.py --results /path/to/results
-
-# Gathering 2: LLM conversations (requires LLM server)
-# Local LLM via LM Studio (default: http://10.151.30.147:1234/v1)
-python bin/nclb_converse.py --results /path/to/results
-
-# Or specify a different server/model
-python bin/nclb_converse.py --results /path/to/results \
-    --base-url http://localhost:1234/v1 \
-    --model qwen/qwen3-coder-30b
-
-# Gathering 3: Integration (pure Python, ~10s)
-python bin/nclb_integrate.py \
-    --proposals /path/to/results/binning/nclb/proposals.json \
-    --results /path/to/results
+python3 bin/nclb_refine.py \
+  --fasta assembly.fasta.gz \
+  --binner initial_contig2bin.tsv \
+  --depths jgi_depths.txt \
+  --markers markers.tsv \
+  --taxonomy kraken2_taxonomy.tsv \
+  --model claude-sonnet-5-5 \
+  --model-fast claude-haiku-5-5 \
+  --budget 15.0 \
+  --workers 8 \
+  --outdir results/refined
 ```
 
-### Converse Options
+Supported formats:
+- **`--binner` / `--extra-binners`**: 2-column `contig_id<TAB>bin_id` TSV or CAMI `.binning` format.
+- **`--depths`**: MetaBAT2/JGI `jgi_summarize_bam_contig_depths` format, CoverM TSV, or plain `contig_id<TAB>depth1...` TSV.
+- **`--markers`**: JSON `{contig_id: [marker, ...]}` or 2-column `contig_id<TAB>marker` (or `contig_id_orf<TAB>marker`) TSV; optional `--marker-sets` CheckM collocated JSON.
+- **`--taxonomy`**: 9-column Kraken2 resolved lineage TSV or 2-column GTDB-style `d__...;p__...;...` TSV.
 
-| Flag | Default | Description |
-|------|---------|-------------|
-| `--base-url` | `http://10.151.30.147:1234/v1` | OpenAI-compatible API endpoint |
-| `--model` | auto-detect | Model name from server |
-| `--max-tool-rounds` | 15 | Max tool call rounds per conversation |
-| `--batch-size` | 5 | Contigs per Round 2 batch |
-| `--max-round2` | 100 | Max unhoused contigs to process |
+### 2. Multi-Binner Ensemble Synthesis + Tiered Model Routing
 
-## Output
-
-```
-results/binning/nclb/
-├── gathering.json         Contig identity cards + community profiles
-├── proposals.json         LLM conversation results (releases, joins, new communities)
-├── communities/
-│   ├── community_001.fa   Refined bin FASTAs
-│   └── ...
-├── contig2community.tsv   One-to-one contig→community (DAS Tool compatible)
-├── contig_membership.tsv  Full membership table (contig, community, type, valence)
-├── valence_report.tsv     Per-contig valence scores
-├── quality_report.tsv     Per-community quality metrics
-├── chronicle.json         Machine-readable conversation log
-└── chronicle.md           Human-readable narrative of all placement decisions
+```bash
+python3 bin/nclb_refine.py \
+  --fasta assembly.fasta.gz \
+  --binner concoct.tsv \
+  --extra-binners vamb.tsv,metabat2.tsv,maxbin2.tsv,binny.tsv \
+  --p1-rounds 3 \
+  --run-rescue \
+  --model claude-sonnet-5-5 \
+  --model-hard claude-opus-5-5 \
+  --model-fast claude-haiku-5-5 \
+  --budget 20.0 \
+  --outdir results/ensemble_refined
 ```
 
-## Project Structure
+### 3. Ultra-Low-Cost Mode (~$1–$3 for Full Metagenome)
+
+```bash
+python3 bin/nclb_refine.py \
+  --fasta assembly.fasta.gz \
+  --binner vamb.tsv \
+  --depths depths.txt \
+  --markers markers.json \
+  --taxonomy taxonomy.tsv \
+  --model claude-haiku-5-5 \
+  --budget 5.0 \
+  --outdir results/haiku_refined
+```
+
+### 4. Reproducing CAMI II Marine Benchmarks
+
+```bash
+# 1. Build leak-free feature cache (observable features only; zero ground truth)
+python3 scripts/prepare_cami2_cache.py
+python3 scripts/recompute_markers_calibrated.py
+
+# 2. Run NCLB v3 refinement + AMBER-exact ground-truth evaluation
+python3 bin/nclb_refine.py \
+  --binner vamb \
+  --p1-rounds 2 \
+  --model claude-sonnet-5-5 \
+  --budget 20.0 --workers 8 \
+  --outdir /data/scratch/nclb_runs/vamb_sonnet \
+  --eval-cami2
+
+# 3. Aggregate all runs and regenerate plots
+python3 scripts/summarize_benchmarks.py
+```
+
+---
+
+## Repository Structure
 
 ```
 nclb/
-├── bin/                           Entry-point scripts
-│   ├── nclb_gather.py             Gathering 1: Self-Knowledge
-│   ├── nclb_converse.py           Gathering 2: Tool-use conversations
-│   └── nclb_integrate.py          Gathering 3: Integration + chronicle
-├── lib/nclb/                      Core library
-│   ├── identity.py                ContigIdentity + CommunityProfile dataclasses, loaders
-│   ├── valence.py                 Valence function + community harmony metrics
-│   ├── voices.py                  ContigToolkit, OpenAI tool definitions, prompt templates
-│   ├── resonance.py               KNN resonance map + scoring
-│   ├── graph.py                   Assembly graph parsing + connectivity
-│   ├── elders.py                  Elder toolkit (BLAST, phylogeny, ANI, MGE detection)
-│   ├── llm.py                     LLM backend abstraction (OpenAI, Anthropic)
-│   ├── mediator.py                Conflict resolution across proposals
-│   └── journal.py                 Chronicle generation (JSON + markdown)
+├── bin/
+│   ├── nclb_refine.py              # Primary NCLB v3 LLM-only MAG refinement CLI
+│   ├── nclb_gather.py              # Legacy danaSeq Gathering 1 (animist pipeline)
+│   ├── nclb_converse.py            # Legacy danaSeq Gathering 2
+│   ├── nclb_integrate.py           # Legacy danaSeq Gathering 3
+│   └── nclb_elders.py              # Legacy phylogenetic Elder tools
+├── lib/nclb/
+│   ├── harness/
+│   │   ├── workspace.py            # Vectorized MetagenomeWorkspace & calibrated CheckM scoring
+│   │   ├── tools.py                # BinScopedWorkspace & HarnessToolkit (Anthropic tool schemas)
+│   │   ├── llm.py                  # Anthropic Messages API runner, 3-point caching, BudgetTracker
+│   │   ├── prompts.py              # Biology-first system & task prompts for Phases 1–4
+│   │   └── engine.py               # Parallel multi-phase RefinementEngine & tiered model router
+│   ├── benchmark/
+│   │   └── cami2.py                # Strictly isolated AMBER-exact CAMI II Marine evaluator
+│   └── ...                         # Legacy animist modules (identity, valence, graph, llm)
+├── scripts/
+│   ├── prepare_cami2_cache.py      # Leak-free CAMI II Marine TNF/GC/depth/taxonomy builder
+│   ├── recompute_markers_calibrated.py  # Exact CheckM Pfam GA + TIGRFAM TC HMM marker caller
+│   ├── build_dev_set.py            # Stratified 50-bin dev-set generator
+│   ├── eval_cami2.py               # Standalone AMBER-exact evaluator CLI
+│   └── summarize_benchmarks.py     # Benchmark aggregator & publication plot generator
 ├── tests/
-│   ├── test_identity.py           Smoke test: load real pipeline data
-│   └── test_valence.py            Test valence on real communities
-├── pyproject.toml
-└── .gitignore
+│   ├── test_harness.py             # Unit tests for workspace, tools, stealth tails, rescue, routing, budget
+│   ├── test_identity.py            # Legacy danaSeq smoke test (auto-skipped if fixture absent)
+│   └── test_valence.py             # Legacy danaSeq smoke test (auto-skipped if fixture absent)
+├── docs/
+│   └── cami2_benchmark_summary.png # 3-panel CAMI II Marine benchmark summary figure
+└── BENCHMARK_CAMI2.md              # Full CAMI II Marine scientific benchmark report
 ```
 
-## Current Status
+## Running Tests
 
-### Implemented
-
-- **Gathering 1** — Complete. Builds identity cards for all contigs with composition, coverage, graph, binner testimony, and geNomad/CheckV MGE annotations. Tested on 28,087 contigs across 45 DAS Tool communities.
-
-- **Gathering 2** — Complete. Tool-use conversation architecture with OpenAI-compatible API. Tested with qwen3-coder-30b via LM Studio. Produces deeper investigations than the earlier data-in-prompt approach (40-100 tool calls per community vs passively echoing numbers).
-
-- **Gathering 3** — Complete. Deterministic conflict resolution, community FASTA extraction, chronicle generation. Produces all output files.
-
-- **Contig tools** — All 9 tools implemented and working (including `what_did_the_oracles_say`, now advertised to the LLM). The LLM calls them during conversations to discover data about each contig.
-
-- **Elder tools** — Library implemented (`elders.py`): BLAST, MAFFT+FastTree phylogeny, minimap2 ANI, mobile element detection, read mapping, targeted re-assembly. Tool definitions ready for Claude tool-use.
-
-- **MGE integration** — geNomad virus/plasmid + CheckV quality data flows into identity cards. Proviruses are flagged as Travelers. Conversation prompts include biological rules about MGE composition divergence.
-
-- **Elder orchestrator** — Complete. `nclb_elders.py` investigates communities with SCG redundancy using 6 evidence types (taxonomy, composition, coverage, MGE status, graph connectivity, ANI). Renders verdicts: ecotype variation, contamination, MGE, or uncertain.
-
-- **Kaiju taxonomy integration** — Complete. `load_kaiju_taxonomy()` in `identity.py` populates per-contig ancestry from the Kaiju Nextflow module output. Auto-discovered by all three gathering scripts.
-
-- **Nextflow integration** — Complete. Four processes (NCLB_GATHER → NCLB_CONVERSE, NCLB_ELDERS → NCLB_INTEGRATE) in `modules/refinement.nf`. Enabled with `--run_nclb --nclb_dir /path/to/nclb`. Conda env at `envs/nclb.yml`.
-
-### Not Yet Implemented
-
-- **Traveler multi-membership** — The data model supports it (`contig_membership.tsv` has type column) but the conversation prompts don't yet explicitly handle dual-citizenship placement for prophages/plasmids.
-
-- **Iteration** — The plan calls for max 3 refinement cycles (Gather → Converse → Integrate → re-evaluate). Currently runs once.
-
-## LLM Requirements
-
-Gathering 2 requires an LLM server. Two options:
-
-1. **Local LLM** (recommended for cost) — Any OpenAI-compatible server (LM Studio, ollama, vLLM). Tested with `qwen3-coder-30b`. Tool calls are free with local inference.
-
-2. **Anthropic API** — Set `ANTHROPIC_API_KEY` in `.env` and use `--backend anthropic`. The `llm.py` module supports both backends, though the current `nclb_converse.py` is wired for OpenAI-compatible only.
-
-## Pipeline Input Requirements
-
-NCLB reads from a completed `danaSeq MAG Assembly` pipeline run:
-
-```
-results/
-├── assembly/
-│   ├── assembly.fasta          Co-assembly (required)
-│   ├── assembly_info.txt       Flye assembly info (required)
-│   ├── assembly_graph.gfa      Flye assembly graph (required)
-│   └── tnf.tsv                 Tetranucleotide frequencies (required)
-├── mapping/
-│   └── depths.txt              CoverM depth table (required)
-├── binning/
-│   ├── semibin/contig_bins.tsv   (at least one binner required)
-│   ├── metabat/contig_bins.tsv
-│   ├── maxbin/contig_bins.tsv
-│   ├── lorbin/contig_bins.tsv
-│   ├── comebin/contig_bins.tsv
-│   ├── dastool/
-│   │   ├── contig2bin.tsv      DAS Tool consensus (required)
-│   │   ├── summary.tsv         DAS Tool quality summary (required)
-│   │   ├── bacteria.scg        Bacterial SCG assignments (optional, enables contribution valence)
-│   │   └── archaea.scg         Archaeal SCG assignments (optional)
-│   └── checkm2/
-│       └── quality_report.tsv  (optional, improves Elder ranking)
-├── annotation/                 (optional, populates gifts + coding density)
-│   └── prokka/
-│       └── *.gff               Prokka GFF annotation (auto-discovered)
-├── mge/                        (optional, enables MGE-aware placement)
-│   ├── genomad/
-│   │   ├── virus_summary.tsv
-│   │   └── plasmid_summary.tsv
-│   └── checkv/
-│       └── quality_summary.tsv
-└── taxonomy/                   (optional, populates ancestry field)
-    └── kaiju/
-        └── kaiju_contigs.tsv
+```bash
+python3 -m unittest discover -s tests -v
 ```
 
 ## License

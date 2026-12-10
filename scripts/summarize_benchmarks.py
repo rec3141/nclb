@@ -83,41 +83,60 @@ def make_figure(records: dict[str, dict], oracle_hq: int, oracle_mq: int, out_pn
     # --- Panel A: Full-Scale Before vs After HQ MAGs across Binners ---
     ax = axes[0]
     binner_runs = [
-        ("CONCOCT", "full_concoct_sonnet"),
-        ("MetaBAT2", "full_metabat2_sonnet"),
-        ("MaxBin2", "full_maxbin2_sonnet"),
-        ("VAMB", "full_vamb_sonnet"),
-        ("UltraBinner", "full_ultrabinner_sonnet"),
-        ("Ensemble\n(LLM)", "full_ensemble_ultrabinner_tiered"),
+        ("CONCOCT\n(Sonnet)", "full_concoct_sonnet", "CONCOCT"),
+        ("MetaBAT2\n(Sonnet)", "full_metabat2_sonnet", "MetaBAT2"),
+        ("MaxBin2\n(Sonnet)", "full_maxbin2_sonnet", "MaxBin2"),
+        ("Binny\n(Haiku)", "full_binny_haiku", "Binny"),
+        ("MetaBinner\n(Haiku)", "full_metabinner_haiku", "MetaBinner"),
+        ("VAMB\n(Opus)", "full_vamb_opus", "VAMB"),
+        ("UltraBinner\n(Sonnet)", "full_ultrabinner_sonnet", "UltraBinner"),
+        ("Ensemble\n(LLM)", "full_ensemble_concoct_final", "CONCOCT"),
     ]
-    labels, before_hq, after_hq, before_mq, after_mq = [], [], [], [], []
-    for lbl, rname in binner_runs:
+    labels, before_hq, after_hq = [], [], []
+    for lbl, rname, raw_key in binner_runs:
         if rname in records:
             ev = records[rname]["eval"]
             labels.append(lbl)
-            before_hq.append(ev["before"]["hq_90_5"])
+            bhq = records["full_concoct_sonnet"]["eval"]["before"]["hq_90_5"] if raw_key == "CONCOCT" and "full_concoct_sonnet" in records else ev["before"]["hq_90_5"]
+            before_hq.append(bhq)
             after_hq.append(ev["after"]["hq_90_5"])
-            before_mq.append(ev["before"]["mq_50_10"])
-            after_mq.append(ev["after"]["mq_50_10"])
 
     x = np.arange(len(labels))
-    w = 0.36
-    bars_b = ax.bar(x - w / 2, before_hq, w, label="Raw binner (HQ)", color="#94a3b8", edgecolor="#475569", linewidth=0.7)
-    colors_a = ["#2563eb" if "Ensemble" not in l else "#7c3aed" for l in labels]
-    bars_a = ax.bar(x + w / 2, after_hq, w, label="+ NCLB v3 LLM (HQ)", color=colors_a, edgecolor="#1e293b", linewidth=0.7)
-    ax.axhline(oracle_hq, color="#dc2626", linestyle="--", linewidth=1.4, label=f"8-binner oracle union ({oracle_hq} HQ)")
+    w = 0.38
+    ax.bar(x - w / 2, before_hq, w, label="Raw binner", color="#94a3b8", edgecolor="#475569", linewidth=0.7)
+    colors_a = ["#7c3aed" if "Ensemble" in l else ("#059669" if "Haiku" in l else "#2563eb") for l in labels]
+    ax.bar(x + w / 2, after_hq, w, label="+ NCLB (Sonnet/Opus)", color=colors_a, edgecolor="#1e293b", linewidth=0.7)
+    # Legend proxies for Haiku & Ensemble colors
+    from matplotlib.patches import Patch
+    handles, leg_labels = ax.get_legend_handles_labels()
+    handles.extend([
+        Patch(facecolor="#059669", edgecolor="#1e293b", label="+ NCLB (Haiku 5.5)"),
+        Patch(facecolor="#7c3aed", edgecolor="#1e293b", label="+ NCLB Ensemble (6+1)"),
+    ])
+    line_h = ax.axhline(oracle_hq, color="#dc2626", linestyle="--", linewidth=1.4, label=f"8-binner oracle union ({oracle_hq} HQ)")
+    handles.append(line_h)
     for b, a, xi in zip(before_hq, after_hq, x):
-        ax.text(xi - w / 2, b + 5, str(b), ha="center", va="bottom", fontsize=8.5, color="#475569")
-        ax.text(xi + w / 2, a + 5, f"{a}\n(+{a-b})", ha="center", va="bottom", fontsize=8.5, fontweight="bold", color="#0f172a")
+        ax.text(xi - w / 2, b + 5, str(b), ha="center", va="bottom", fontsize=7.3, color="#475569")
+        ax.text(xi + w / 2, a + 5, f"{a}\n(+{a-b})", ha="center", va="bottom", fontsize=7.3, fontweight="bold", color="#0f172a")
     ax.set_xticks(x)
-    ax.set_xticklabels(labels, fontsize=9)
+    ax.set_xticklabels(labels, fontsize=7.6, rotation=18, ha="right")
     ax.set_ylabel("Unique High-Quality MAGs (≥90% comp, ≤5% contam)")
     ax.set_title("A. Full CAMI II Marine: HQ MAG Recovery")
-    ax.set_ylim(0, max(after_hq + [oracle_hq]) + 65)
-    ax.legend(loc="upper left", fontsize=8.2, frameon=False)
+    ax.set_ylim(0, max(after_hq + [oracle_hq]) + 95)
+    ax.legend(handles=handles, loc="upper left", fontsize=7.5, frameon=False, ncol=2)
 
     # --- Panel B: Model Scaling (Cost vs HQ MAGs) ---
     ax = axes[1]
+    # Explicit non-overlapping label positions (xytext in data coords, ha)
+    pos_overrides = {
+        ("VAMB", "Raw"): (1.5, 245, "left"),
+        ("VAMB", "Haiku 5.5"): (2.5, 270, "left"),
+        ("VAMB", "Sonnet 5.5"): (14.5, 265, "center"),
+        ("VAMB", "Opus 5.5"): (23.0, 280, "right"),
+        ("CONCOCT", "Raw"): (1.8, 78, "left"),
+        ("CONCOCT", "Haiku 5.5"): (4.0, 326, "left"),
+        ("CONCOCT", "Sonnet 5.5"): (16.5, 355, "center"),
+    }
     scaling_specs = [
         ("VAMB", [
             ("Raw", 0.0, None, "#64748b", "s"),
@@ -151,42 +170,64 @@ def make_figure(records: dict[str, dict], oracle_hq: int, oracle_mq: int, out_pn
             xs.append(c)
             ys.append(hq)
             ax.scatter([c], [hq], color=col, marker=mkr, s=75, zorder=5, edgecolors="#0f172a", linewidths=0.7)
-            dx = 0.6 if c < 20 else -0.6
-            ha = "left" if c < 20 else "right"
-            dy = 7 if bname == "VAMB" else -15
-            ax.annotate(f"{bname} {mlbl}\n({hq} HQ, ${c:.2f})", (c, hq), xytext=(c + dx, hq + dy),
-                        fontsize=7.8, ha=ha, color="#0f172a")
-        ax.plot(xs, ys, linestyle="-", linewidth=1.4, alpha=0.65, color="#2563eb" if bname == "VAMB" else "#f59e0b", label=f"{bname} scaling")
-    ax.axhline(oracle_hq, color="#dc2626", linestyle="--", linewidth=1.2, alpha=0.8)
+            tx, ty, ha = pos_overrides.get((bname, mlbl), (c + 0.8, hq + 8, "left"))
+            ax.annotate(
+                f"{bname} {mlbl}\n({hq} HQ, ${c:.2f})",
+                xy=(c, hq),
+                xytext=(tx, ty),
+                fontsize=7.6,
+                ha=ha,
+                color="#0f172a",
+                arrowprops=dict(arrowstyle="-", color="#94a3b8", lw=0.7, shrinkA=2, shrinkB=4),
+            )
+        ax.plot(xs, ys, linestyle="-", linewidth=1.6, alpha=0.7, color="#2563eb" if bname == "VAMB" else "#f59e0b", label=f"{bname} scaling")
+    ax.axhline(oracle_hq, color="#dc2626", linestyle="--", linewidth=1.2, alpha=0.85, label=f"Oracle union ({oracle_hq} HQ)")
     ax.set_xlabel("Total Anthropic API Spend (USD, with prompt caching)")
     ax.set_ylabel("Unique High-Quality MAGs (≥90% / ≤5%)")
     ax.set_title("B. Claude 5.5 Model Scaling (Cost vs HQ)")
-    ax.set_xlim(-1.0, max(28.0, max((r["cost_usd"] for r in records.values()), default=25.0) + 3.0))
-    ax.set_ylim(50, max(after_hq + [oracle_hq]) + 55)
-    ax.legend(loc="lower right", fontsize=8.5, frameon=False)
+    ax.set_xlim(-1.2, 27.5)
+    ax.set_ylim(55, 385)
+    ax.legend(loc="lower right", fontsize=8.0, frameon=False)
 
     # --- Panel C: Purity vs Completeness (F1 Shift) ---
     ax = axes[2]
-    for lbl, rname in binner_runs:
+    shift_runs = [
+        ("CONCOCT", "full_concoct_sonnet", None, (-11.0, 0.9)),
+        ("MetaBAT2", "full_metabat2_sonnet", None, (-12.5, 0.65)),
+        ("MaxBin2", "full_maxbin2_sonnet", None, (-4.5, -1.05)),
+        ("Binny", "full_binny_haiku", None, (-9.5, 0.65)),
+        ("MetaBinner", "full_metabinner_haiku", None, (-12.0, -0.95)),
+        ("VAMB (Opus)", "full_vamb_opus", None, (-12.5, -1.0)),
+        ("UltraBinner", "full_ultrabinner_sonnet", None, (1.2, 0.35)),
+        ("Ensemble (LLM)", "full_ensemble_concoct_final", "full_concoct_sonnet", (-11.0, -1.05)),
+    ]
+    for lbl, rname, raw_ref, (dx_t, dy_t) in shift_runs:
         if rname not in records:
             continue
         ev = records[rname]["eval"]
-        b, a = ev["before"], ev["after"]
-        bp, bc = b["bp_purity"] * 100, b["bp_completeness"] * 100
-        ap, ac = a["bp_purity"] * 100, a["bp_completeness"] * 100
-        ax.scatter([bp], [bc], color="#94a3b8", s=60, edgecolors="#475569", zorder=4)
-        ax.scatter([ap], [ac], color="#7c3aed" if "Ensemble" in lbl else "#2563eb", s=85, edgecolors="#0f172a", zorder=5)
+        b = records[raw_ref]["eval"]["before"] if raw_ref and raw_ref in records else ev["before"]
+        a = ev["after"]
+        bp, bc = b["bp_weighted_purity"] * 100, b["bp_weighted_completeness"] * 100
+        ap, ac = a["bp_weighted_purity"] * 100, a["bp_weighted_completeness"] * 100
+        ax.scatter([bp], [bc], color="#94a3b8", s=55, edgecolors="#475569", zorder=4)
+        ax.scatter([ap], [ac], color="#7c3aed" if "Ensemble" in lbl else ("#059669" if lbl in ("Binny", "MetaBinner") else "#2563eb"), s=80, edgecolors="#0f172a", zorder=5)
         ax.annotate(
             "", xy=(ap, ac), xytext=(bp, bc),
-            arrowprops=dict(arrowstyle="->", color="#1e293b", lw=1.3, shrinkA=4, shrinkB=5),
+            arrowprops=dict(arrowstyle="->", color="#1e293b", lw=1.2, shrinkA=4, shrinkB=5),
         )
-        short = lbl.replace("\n", " ")
-        ax.text(ap + 0.5, ac + 0.4, f"{short}\n(F1={a['bp_f1']:.3f})", fontsize=7.8, color="#0f172a")
+        ax.annotate(
+            f"{lbl} ({a['bp_f1']:.3f})",
+            xy=(ap, ac),
+            xytext=(ap + dx_t, ac + dy_t),
+            fontsize=7.6,
+            color="#0f172a",
+            arrowprops=dict(arrowstyle="-", color="#cbd5e1", lw=0.6, shrinkA=1, shrinkB=4),
+        )
     ax.set_xlabel("bp-Weighted Purity (%)")
     ax.set_ylabel("bp-Weighted Completeness (%)")
     ax.set_title("C. Assembly-Wide Purity–Completeness Shift")
-    ax.set_xlim(50, 102)
-    ax.set_ylim(82, 95)
+    ax.set_xlim(50, 106)
+    ax.set_ylim(79, 93.5)
     ax.grid(True, linestyle=":", alpha=0.4)
 
     plt.tight_layout()
@@ -245,7 +286,7 @@ def main():
             f"{b['hq_90_5']:3d}->{a['hq_90_5']:3d} ({dhq:+4d})   | "
             f"{b['mq_50_10']:3d}->{a['mq_50_10']:3d} ({dmq:+4d})   | "
             f"{b['bp_f1']:.3f}->{a['bp_f1']:.3f} | "
-            f"{b['bp_purity']:.3f}->{a['bp_purity']:.3f} | {gl:>7s}"
+            f"{b['bp_weighted_purity']:.3f}->{a['bp_weighted_purity']:.3f} | {gl:>7s}"
         )
 
     out_payload = {
