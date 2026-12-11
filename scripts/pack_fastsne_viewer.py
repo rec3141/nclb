@@ -290,7 +290,7 @@ def build_table(
 def run_pack(tsv_path: Path, out_path: Path, title: str, layer_args: list[tuple[str, str]], page_size: int = 0) -> None:
     cmd = [
         sys.executable, str(PACK_SCRIPT), str(out_path),
-        "--emb", f"fastsne TNF={tsv_path}:x,y",
+        "--emb", f"fastsne 5-mers={tsv_path}:x,y",
         "--title", title,
     ]
     if page_size > 0:
