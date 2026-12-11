@@ -269,43 +269,11 @@ def main() -> None:
     run_pack(t_c3_full, work / "cami3_gut.fsv", "CAMI III Human Gut (240,001 contigs ≥1 kb)", c3_layers)
     t_c3_full.unlink()
 
-    # 3. CAMI II Marine — WEB REPORT (>=5 kb, paged <3 MB/file so total report folder <8 MB)
-    print("[3/4] Building CAMI II Marine WEB REPORT (>=5 kb, paged <3 MB/file)...")
-    c2_lens = np.load("/data/scratch/nclb_cami2_cache/tnf_1kb.npz")["lengths"]
-    c2_bp_frac = 100.0 * c2_lens[c2_lens >= 5000].sum() / c2_lens.sum()
-    df_c2_web, _ = build_table(
-        Path("/data/scratch/nclb_fastsne/cami2_marine_tsne.tsv"),
-        Path("/data/scratch/nclb_cami2_cache/tnf_1kb.npz"),
-        c2_truth, c2_tax, CAMI2_LAYERS, min_len=5000,
-    )
-    t_c2_web = work / "_cami2_web.tsv"
-    df_c2_web.to_csv(t_c2_web, sep="\t", index=False)
-    for old in report_vdir.glob("cami2_marine*"):
+    # 3. Copy full >=1 kb bundles into Cryomics Lab report (under 100 MB report / 50 MB file limits)
+    for old in report_vdir.glob("cami*"):
         old.unlink()
-    run_pack(
-        t_c2_web, report_vdir / "cami2_marine.json",
-        f"CAMI II Marine ({len(df_c2_web):,} contigs ≥5 kb · {c2_bp_frac:.0f}% bp)",
-        c2_layers, page_size=28000,
-    )
-    t_c2_web.unlink()
-
-    # 4. CAMI III Human Gut — WEB REPORT (>=4.5 kb, <3 MB single file)
-    print("[4/4] Building CAMI III Human Gut WEB REPORT (>=4.5 kb, <3 MB single file)...")
-    c3_lens = np.load("/data/scratch/nclb_cami3_short_cache/tnf_1kb.npz")["lengths"]
-    c3_bp_frac = 100.0 * c3_lens[c3_lens >= 4500].sum() / c3_lens.sum()
-    df_c3_web, _ = build_table(
-        Path("/data/scratch/nclb_fastsne/cami3_gut_tsne.tsv"),
-        Path("/data/scratch/nclb_cami3_short_cache/tnf_1kb.npz"),
-        c3_truth, c3_tax, CAMI3_LAYERS, min_len=4500,
-    )
-    t_c3_web = work / "_cami3_web.tsv"
-    df_c3_web.to_csv(t_c3_web, sep="\t", index=False)
-    run_pack(
-        t_c3_web, report_vdir / "cami3_gut.fsv",
-        f"CAMI III Human Gut ({len(df_c3_web):,} contigs ≥4.5 kb · {c3_bp_frac:.0f}% bp)",
-        c3_layers, page_size=0,
-    )
-    t_c3_web.unlink()
+    shutil.copy2(work / "cami2_marine.fsv", report_vdir / "cami2_marine.fsv")
+    shutil.copy2(work / "cami3_gut.fsv", report_vdir / "cami3_gut.fsv")
 
     print("\n=== File sizes ===")
     for d in [work, report_vdir]:
