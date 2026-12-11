@@ -143,14 +143,29 @@ def filter_bin_map(ids: list[str], lengths: np.ndarray, mapping: dict[str, str],
     return out
 
 
+def load_taxonomy_ranks(tax_path: Path, ranks: list[str]) -> dict[str, dict[str, str]]:
+    """Load Kraken 2 taxonomy TSV into {rank: {contig_id: taxon_name}} for non-empty ranks."""
+    df = pd.read_csv(tax_path, sep="\t", dtype=str).fillna("")
+    cids = df[df.columns[0]].tolist()
+    out: dict[str, dict[str, str]] = {}
+    for r in ranks:
+        if r not in df.columns:
+            continue
+        vals = df[r].tolist()
+        if any(vals):
+            out[r] = {cid: v for cid, v in zip(cids, vals) if v}
+    return out
+
+
 def build_table(
     tsne_tsv: Path,
     npz_path: Path,
     truth_map: dict[str, str],
+    tax_maps: dict[str, dict[str, str]],
     layer_specs: list[tuple[str, Path]],
     min_len: int = 1000,
 ) -> tuple[pd.DataFrame, list[tuple[str, str]]]:
-    """Assemble a single unified TSV DataFrame with x, y, gc, depth, truth, and every binner layer."""
+    """Assemble a single unified TSV DataFrame with x, y, gc, depth, truth, phylogeny, and every binner layer."""
     e = pd.read_csv(tsne_tsv, sep="\t", dtype={"id": str}, engine="c")
     z = np.load(npz_path, allow_pickle=True)
     names = [str(s) for s in z["names"]]
@@ -175,12 +190,17 @@ def build_table(
         "depth": np.array([dep_map.get(cid, np.nan) for cid in all_ids])[keep_mask],
     })
 
-    # Layer ordering: Ground Truth first, then binners/LLM binners, then GC and Depth
+    # Layer ordering: Ground Truth, Kraken 2 phylogeny ranks, binners/LLM binners, GC and Depth
     layer_args: list[tuple[str, str]] = []
 
     truth_col = np.array([truth_map.get(cid, "") for cid in all_ids], dtype=object)[keep_mask]
     df["col_truth"] = truth_col
     layer_args.append(("Ground Truth", "col_truth"))
+
+    for rank, rmap in tax_maps.items():
+        cname = f"tax_{rank}"
+        df[cname] = np.array([rmap.get(cid, "") for cid in all_ids], dtype=object)[keep_mask]
+        layer_args.append((f"Phylogeny: {rank.capitalize()}", cname))
 
     for idx, (label, path) in enumerate(layer_specs):
         if not path.exists():
@@ -219,13 +239,16 @@ def main() -> None:
     report_vdir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(VIEWER_HTML, report_vdir / "viewer.html")
 
+    tax_ranks = ["domain", "phylum", "class", "order", "family", "genus", "species"]
+
     # 1. CAMI II Marine — FULL (all 350,238 contigs >=1 kb)
     print("[1/4] Building CAMI II Marine FULL (>=1 kb, all 350,238 contigs)...")
     c2_truth = load_cami2_truth()
+    c2_tax = load_taxonomy_ranks(Path("/data/scratch/nclb_cami2_cache/taxonomy_1kb.tsv"), tax_ranks)
     df_c2_full, c2_layers = build_table(
         Path("/data/scratch/nclb_fastsne/cami2_marine_tsne.tsv"),
         Path("/data/scratch/nclb_cami2_cache/tnf_1kb.npz"),
-        c2_truth, CAMI2_LAYERS, min_len=1000,
+        c2_truth, c2_tax, CAMI2_LAYERS, min_len=1000,
     )
     t_c2_full = work / "_cami2_full.tsv"
     df_c2_full.to_csv(t_c2_full, sep="\t", index=False)
@@ -235,24 +258,25 @@ def main() -> None:
     # 2. CAMI III Human Gut — FULL (all 240,001 contigs >=1 kb)
     print("[2/4] Building CAMI III Human Gut FULL (>=1 kb, all 240,001 contigs)...")
     c3_truth = load_cami3_truth()
+    c3_tax = load_taxonomy_ranks(Path("/data/scratch/nclb_cami3_short_cache/taxonomy_1kb.tsv"), tax_ranks)
     df_c3_full, c3_layers = build_table(
         Path("/data/scratch/nclb_fastsne/cami3_gut_tsne.tsv"),
         Path("/data/scratch/nclb_cami3_short_cache/tnf_1kb.npz"),
-        c3_truth, CAMI3_LAYERS, min_len=1000,
+        c3_truth, c3_tax, CAMI3_LAYERS, min_len=1000,
     )
     t_c3_full = work / "_cami3_full.tsv"
     df_c3_full.to_csv(t_c3_full, sep="\t", index=False)
     run_pack(t_c3_full, work / "cami3_gut.fsv", "CAMI III Human Gut (240,001 contigs ≥1 kb)", c3_layers)
     t_c3_full.unlink()
 
-    # 3. CAMI II Marine — WEB REPORT (>=4 kb, paged <3 MB/file so total report folder <8 MB)
-    print("[3/4] Building CAMI II Marine WEB REPORT (>=4 kb, paged <3 MB/file)...")
-    c2_bp_pct = 100.0 * np.load("/data/scratch/nclb_cami2_cache/tnf_1kb.npz")["lengths"]
-    c2_bp_frac = 100.0 * c2_bp_pct[c2_bp_pct >= 4000].sum() / c2_bp_pct.sum()
+    # 3. CAMI II Marine — WEB REPORT (>=5 kb, paged <3 MB/file so total report folder <8 MB)
+    print("[3/4] Building CAMI II Marine WEB REPORT (>=5 kb, paged <3 MB/file)...")
+    c2_lens = np.load("/data/scratch/nclb_cami2_cache/tnf_1kb.npz")["lengths"]
+    c2_bp_frac = 100.0 * c2_lens[c2_lens >= 5000].sum() / c2_lens.sum()
     df_c2_web, _ = build_table(
         Path("/data/scratch/nclb_fastsne/cami2_marine_tsne.tsv"),
         Path("/data/scratch/nclb_cami2_cache/tnf_1kb.npz"),
-        c2_truth, CAMI2_LAYERS, min_len=4000,
+        c2_truth, c2_tax, CAMI2_LAYERS, min_len=5000,
     )
     t_c2_web = work / "_cami2_web.tsv"
     df_c2_web.to_csv(t_c2_web, sep="\t", index=False)
@@ -260,25 +284,25 @@ def main() -> None:
         old.unlink()
     run_pack(
         t_c2_web, report_vdir / "cami2_marine.json",
-        f"CAMI II Marine ({len(df_c2_web):,} contigs ≥4 kb · {c2_bp_frac:.0f}% bp)",
-        c2_layers, page_size=36000,
+        f"CAMI II Marine ({len(df_c2_web):,} contigs ≥5 kb · {c2_bp_frac:.0f}% bp)",
+        c2_layers, page_size=28000,
     )
     t_c2_web.unlink()
 
-    # 4. CAMI III Human Gut — WEB REPORT (>=3.5 kb, <3 MB single file)
-    print("[4/4] Building CAMI III Human Gut WEB REPORT (>=3.5 kb, <3 MB single file)...")
-    c3_bp_pct = np.load("/data/scratch/nclb_cami3_short_cache/tnf_1kb.npz")["lengths"]
-    c3_bp_frac = 100.0 * c3_bp_pct[c3_bp_pct >= 3500].sum() / c3_bp_pct.sum()
+    # 4. CAMI III Human Gut — WEB REPORT (>=4.5 kb, <3 MB single file)
+    print("[4/4] Building CAMI III Human Gut WEB REPORT (>=4.5 kb, <3 MB single file)...")
+    c3_lens = np.load("/data/scratch/nclb_cami3_short_cache/tnf_1kb.npz")["lengths"]
+    c3_bp_frac = 100.0 * c3_lens[c3_lens >= 4500].sum() / c3_lens.sum()
     df_c3_web, _ = build_table(
         Path("/data/scratch/nclb_fastsne/cami3_gut_tsne.tsv"),
         Path("/data/scratch/nclb_cami3_short_cache/tnf_1kb.npz"),
-        c3_truth, CAMI3_LAYERS, min_len=3500,
+        c3_truth, c3_tax, CAMI3_LAYERS, min_len=4500,
     )
     t_c3_web = work / "_cami3_web.tsv"
     df_c3_web.to_csv(t_c3_web, sep="\t", index=False)
     run_pack(
         t_c3_web, report_vdir / "cami3_gut.fsv",
-        f"CAMI III Human Gut ({len(df_c3_web):,} contigs ≥3.5 kb · {c3_bp_frac:.0f}% bp)",
+        f"CAMI III Human Gut ({len(df_c3_web):,} contigs ≥4.5 kb · {c3_bp_frac:.0f}% bp)",
         c3_layers, page_size=0,
     )
     t_c3_web.unlink()
