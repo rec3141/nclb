@@ -85,7 +85,66 @@ def load_binning_map(path: Path) -> dict[str, str]:
     return mapping
 
 
-def load_cami2_truth() -> dict[str, str]:
+TAXDUMP_DIR = Path("/data/scratch/refdbs/blast")
+
+
+def load_ncbi_taxdump(taxdump_dir: Path = TAXDUMP_DIR) -> tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, str]]:
+    """Load NCBI nodes.dmp, names.dmp, and merged.dmp for exact truth taxid lineage lookup."""
+    parent: dict[str, str] = {}
+    rank: dict[str, str] = {}
+    name: dict[str, str] = {}
+    merged: dict[str, str] = {}
+    with open(taxdump_dir / "nodes.dmp") as f:
+        for line in f:
+            p = [x.strip() for x in line.split("|")]
+            parent[p[0]] = p[1]
+            rank[p[0]] = "domain" if p[2] == "superkingdom" else p[2]
+    with open(taxdump_dir / "names.dmp") as f:
+        for line in f:
+            p = [x.strip() for x in line.split("|")]
+            if p[3] == "scientific name":
+                name[p[0]] = p[1]
+    mp = taxdump_dir / "merged.dmp"
+    if mp.exists():
+        with open(mp) as f:
+            for line in f:
+                p = [x.strip() for x in line.split("|")]
+                merged[p[0]] = p[1]
+    return parent, rank, name, merged
+
+
+def resolve_taxids(
+    contig_taxid: dict[str, str],
+    taxdump: tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, str]],
+    ranks: list[str],
+) -> dict[str, dict[str, str]]:
+    """Resolve {contig_id: taxid} to {rank: {contig_id: scientific_name}} via NCBI taxdump."""
+    parent, rank, name, merged = taxdump
+    rank_set = set(ranks)
+    tid_cache: dict[str, dict[str, str]] = {}
+    for tid in set(contig_taxid.values()):
+        cur = merged.get(tid, tid)
+        lin: dict[str, str] = {}
+        seen: set[str] = set()
+        while cur and cur not in seen and cur in parent:
+            seen.add(cur)
+            r = rank.get(cur, "")
+            if r in rank_set and r not in lin:
+                lin[r] = name.get(cur, "")
+            nxt = parent[cur]
+            if nxt == cur:
+                break
+            cur = nxt
+        tid_cache[tid] = lin
+    out: dict[str, dict[str, str]] = {}
+    for r in ranks:
+        rmap = {cid: tid_cache[tid][r] for cid, tid in contig_taxid.items() if r in tid_cache.get(tid, {}) and tid_cache[tid][r]}
+        if rmap:
+            out[r] = rmap
+    return out
+
+
+def load_cami2_truth() -> tuple[dict[str, str], dict[str, str]]:
     base = Path("/data/scratch/metapanclust_data/cami2_marine")
     meta = {}
     with open(base / "simulation_short_read/metadata.tsv") as f:
@@ -95,24 +154,28 @@ def load_cami2_truth() -> dict[str, str]:
             if len(parts) >= 3:
                 meta[parts[0]] = parts[2]
     mapping: dict[str, str] = {}
+    taxids: dict[str, str] = {}
     with open(base / "eval_repo/binning/genome_binning/marine_dataset/data/ground_truth/gsa_pooled_mapping_short.binning") as f:
         for line in f:
             s = line.strip()
             if not s or s.startswith("@") or s.startswith("#"):
                 continue
             parts = s.split("\t")
-            if len(parts) >= 2:
+            if len(parts) >= 3:
                 g = parts[1]
                 cat = meta.get(g, "unknown")
                 mapping[parts[0]] = "(plasmid/virus)" if cat in ("plasmid", "virus", "unknown") else g
-    return mapping
+                taxids[parts[0]] = parts[2]
+    return mapping, taxids
 
 
-def load_cami3_truth() -> dict[str, str]:
+def load_cami3_truth() -> tuple[dict[str, str], dict[str, str]]:
     mapping: dict[str, str] = {}
+    taxids: dict[str, str] = {}
     with gzip.open("/data/scratch/nclb_cami3_short/truth/gsa_pooled_mapping.tsv.gz", "rt") as f:
-        next(f)
         for line in f:
+            if line.startswith("@") or line.startswith("#"):
+                continue
             parts = line.rstrip("\n").split("\t")
             if len(parts) < 3:
                 continue
@@ -121,7 +184,8 @@ def load_cami3_truth() -> dict[str, str]:
                 mapping[cid] = "(human host)"
             else:
                 mapping[cid] = gid
-    return mapping
+            taxids[cid] = taxid
+    return mapping, taxids
 
 
 def filter_bin_map(ids: list[str], lengths: np.ndarray, mapping: dict[str, str], min_bp: int = 200_000) -> list[str]:
@@ -161,7 +225,8 @@ def build_table(
     tsne_tsv: Path,
     npz_path: Path,
     truth_map: dict[str, str],
-    tax_maps: dict[str, dict[str, str]],
+    truth_tax_maps: dict[str, dict[str, str]],
+    kraken_tax_maps: dict[str, dict[str, str]],
     layer_specs: list[tuple[str, Path]],
     min_len: int = 1000,
 ) -> tuple[pd.DataFrame, list[tuple[str, str]]]:
@@ -190,17 +255,22 @@ def build_table(
         "depth": np.array([dep_map.get(cid, np.nan) for cid in all_ids])[keep_mask],
     })
 
-    # Layer ordering: Ground Truth, Kraken 2 phylogeny ranks, binners/LLM binners, GC and Depth
+    # Layer ordering: Ground Truth, Truth Phylogeny, Kraken 2 Phylogeny, binners/LLM binners, GC and Depth
     layer_args: list[tuple[str, str]] = []
 
     truth_col = np.array([truth_map.get(cid, "") for cid in all_ids], dtype=object)[keep_mask]
     df["col_truth"] = truth_col
-    layer_args.append(("Ground Truth", "col_truth"))
+    layer_args.append(("Ground Truth (genome)", "col_truth"))
 
-    for rank, rmap in tax_maps.items():
-        cname = f"tax_{rank}"
+    for rank, rmap in truth_tax_maps.items():
+        cname = f"ttax_{rank}"
         df[cname] = np.array([rmap.get(cid, "") for cid in all_ids], dtype=object)[keep_mask]
-        layer_args.append((f"Phylogeny: {rank.capitalize()}", cname))
+        layer_args.append((f"Truth: {rank.capitalize()}", cname))
+
+    for rank, rmap in kraken_tax_maps.items():
+        cname = f"ktax_{rank}"
+        df[cname] = np.array([rmap.get(cid, "") for cid in all_ids], dtype=object)[keep_mask]
+        layer_args.append((f"Kraken 2: {rank.capitalize()}", cname))
 
     for idx, (label, path) in enumerate(layer_specs):
         if not path.exists():
@@ -240,15 +310,18 @@ def main() -> None:
     shutil.copy2(VIEWER_HTML, report_vdir / "viewer.html")
 
     tax_ranks = ["domain", "phylum", "class", "order", "family", "genus", "species"]
+    print("[0/2] Loading NCBI taxdump from", TAXDUMP_DIR)
+    taxdump = load_ncbi_taxdump(TAXDUMP_DIR)
 
     # 1. CAMI II Marine — FULL (all 350,238 contigs >=1 kb)
-    print("[1/4] Building CAMI II Marine FULL (>=1 kb, all 350,238 contigs)...")
-    c2_truth = load_cami2_truth()
-    c2_tax = load_taxonomy_ranks(Path("/data/scratch/nclb_cami2_cache/taxonomy_1kb.tsv"), tax_ranks)
+    print("[1/2] Building CAMI II Marine FULL (>=1 kb, all 350,238 contigs)...")
+    c2_truth, c2_tids = load_cami2_truth()
+    c2_ttax = resolve_taxids(c2_tids, taxdump, tax_ranks)
+    c2_ktax = load_taxonomy_ranks(Path("/data/scratch/nclb_cami2_cache/taxonomy_1kb.tsv"), tax_ranks)
     df_c2_full, c2_layers = build_table(
         Path("/data/scratch/nclb_fastsne/cami2_marine_tsne.tsv"),
         Path("/data/scratch/nclb_cami2_cache/tnf_1kb.npz"),
-        c2_truth, c2_tax, CAMI2_LAYERS, min_len=1000,
+        c2_truth, c2_ttax, c2_ktax, CAMI2_LAYERS, min_len=1000,
     )
     t_c2_full = work / "_cami2_full.tsv"
     df_c2_full.to_csv(t_c2_full, sep="\t", index=False)
@@ -256,13 +329,14 @@ def main() -> None:
     t_c2_full.unlink()
 
     # 2. CAMI III Human Gut — FULL (all 240,001 contigs >=1 kb)
-    print("[2/4] Building CAMI III Human Gut FULL (>=1 kb, all 240,001 contigs)...")
-    c3_truth = load_cami3_truth()
-    c3_tax = load_taxonomy_ranks(Path("/data/scratch/nclb_cami3_short_cache/taxonomy_1kb.tsv"), tax_ranks)
+    print("[2/2] Building CAMI III Human Gut FULL (>=1 kb, all 240,001 contigs)...")
+    c3_truth, c3_tids = load_cami3_truth()
+    c3_ttax = resolve_taxids(c3_tids, taxdump, tax_ranks)
+    c3_ktax = load_taxonomy_ranks(Path("/data/scratch/nclb_cami3_short_cache/taxonomy_1kb.tsv"), tax_ranks)
     df_c3_full, c3_layers = build_table(
         Path("/data/scratch/nclb_fastsne/cami3_gut_tsne.tsv"),
         Path("/data/scratch/nclb_cami3_short_cache/tnf_1kb.npz"),
-        c3_truth, c3_tax, CAMI3_LAYERS, min_len=1000,
+        c3_truth, c3_ttax, c3_ktax, CAMI3_LAYERS, min_len=1000,
     )
     t_c3_full = work / "_cami3_full.tsv"
     df_c3_full.to_csv(t_c3_full, sep="\t", index=False)
